@@ -66,6 +66,7 @@ async def sub_agent_solve(
     override: SubTaskOverride | None = None,
     *,
     reasoning_cb=None,
+    reuse_retrieval: tuple[Any, list[dict]] | None = None,
 ) -> SubResult:
     """Execute one sub-task: retrieve → budget fit → generate → write produces.
 
@@ -79,6 +80,9 @@ async def sub_agent_solve(
         override: Optional Re-Plan override (rewritten query or feedback)
         reasoning_cb: async (phase, delta) -> None；LLM 思考增量走 "solve"，
             子任务检索/完成结构化步骤走 "task"（前端思考面板展示）
+        reuse_retrieval: (RetrievalOutput, fit 后 relevant) —— replay/regenerate
+            且 query 未变时由 solve_phase 从缓存注入，跳过零信息增益的重复检索；
+            query 被改写（re_retrieve / replan 携带新 query）时为 None 重新检索。
 
     Returns:
         SubResult with section_text, confidence, coverage_status, sources, dep_snapshot
@@ -100,18 +104,30 @@ async def sub_agent_solve(
     cfg = get_config()
 
     # 1. Retrieve (main + media vectors)
-    retrieval = await _retrieve_for_subtask(task, query, ctx)
-    docs = retrieval.fused_items if retrieval else []
-    # 思考面板：子任务检索结果（task.retrieve 过程可视化）
-    await _emit_step(reasoning_cb, "task",
-                     f"▸ 检索「{query[:40]}」命中 {len(docs)} 条")
+    #    Re-Plan 复用：override 未改 query（regenerate / stale rerun）时直接
+    #    复用上一轮该任务的检索输出——同请求内检索是确定性的，原路径用同一
+    #    query 重跑 retrieve_pipeline，hit_count 与上一轮逐字节一致（298 案例
+    #    实测 248/254 完全相同），纯白跑；只有 LLM 真改写 query（re_retrieve
+    #    / replan 的 new_query）才重新检索（有信息增益）。
+    if reuse_retrieval is not None:
+        retrieval, relevant = reuse_retrieval
+        docs = relevant
+        await _emit_step(reasoning_cb, "task",
+                         f"▸ 复用上轮检索「{query[:40]}」({len(docs)} 条)")
+    else:
+        retrieval = await _retrieve_for_subtask(task, query, ctx)
+        docs = retrieval.fused_items if retrieval else []
+        # 思考面板：子任务检索结果（task.retrieve 过程可视化）
+        await _emit_step(reasoning_cb, "task",
+                         f"▸ 检索「{query[:40]}」命中 {len(docs)} 条")
 
     # 1b. Comment vector fallback — when main+media retrieval is empty,
     # search comment vectors to find content whose comments discuss the
     # query topic. This catches cases where the post itself doesn't match
     # but the comments contain relevant info (e.g. a general food post
     # whose comments mention specific Shanghai dishes).
-    if not docs:
+    # （复用分支已带上一轮检索后的 relevant，命中数 ≥0，无需回退）
+    if not docs and reuse_retrieval is None:
         comment_retrieval = await _retrieve_comments_fallback(task, query, ctx)
         if comment_retrieval.fused_items:
             log.info("sub_agent_solve[%s]: comment fallback found %d docs",
@@ -131,16 +147,36 @@ async def sub_agent_solve(
     #    rerank 精排保证，且 DAG 从不消费 gate 返回的 rewrite/re-retrieve
     #    decision——fallback 链在此本就是死代码）。直接取检索结果，
     #    保留 fit_budget 收口（见下一步）。
-    relevant = retrieval.fused_items if retrieval else []
+    if reuse_retrieval is None:
+        relevant = retrieval.fused_items if retrieval else []
 
     # 3. Budget fit（v4.2: CRAG 精炼已移除，保留 token 预算收口；参数
     #    creative_context_token_budget(15000) + top_k_complete=15 不动，
     #    保证前 15 条完整注入、不碰 simple QA 的 context_token_budget(3000)）
-    try:
-        budget = cfg.generation.creative_context_token_budget
-        relevant = fit_budget(relevant, budget, top_k_complete=15)
-    except Exception as e:
-        log.warning("sub_agent_solve[%s]: fit_budget failed: %s", task.id, e)
+    #    est_keys 传真实注入文本（document→...→title、每条按 _build_section_prompt
+    #    的 body[:1800] 对齐）——v4.2 修复：默认按 summary/title 估算在检索详情
+    #    summary 缺失时会失效，254 条粗召回（unbounded 全量）全部通过 fit_budget
+    #    进入 relevant → sources 数百条 + solve 上下文超发（298 引用源案例根因）。
+    #    复用分支跳过 fit（缓存存的就是 fit 后的 relevant，逐字节一致）。
+    if reuse_retrieval is None:
+        try:
+            budget = cfg.generation.creative_context_token_budget
+            relevant = fit_budget(
+                relevant, budget, top_k_complete=15,
+                est_keys=("document", "media_text", "main_text",
+                          "summary", "content", "title"),
+                est_max_chars=1800,
+            )
+        except Exception as e:
+            log.warning("sub_agent_solve[%s]: fit_budget failed: %s", task.id, e)
+        # 写回缓存：同任务后续 replan（query 未变）/ stale rerun 复用，
+        # 避免「两次一样 query 的检索」零信息增益重跑。
+        try:
+            ctx.artifacts.setdefault("solve_retrieval_cache", {})[task.id] = (
+                retrieval, relevant)
+        except Exception as e:
+            log.warning("sub_agent_solve[%s]: retrieval cache write failed: %s",
+                        task.id, e)
 
     # 4. Coverage assessment (rule-based, zero LLM)
     coverage = _assess_coverage(relevant)
@@ -238,7 +274,7 @@ async def sub_agent_solve(
             sources=[], dep_snapshot=dep_snapshot,
         )
 
-    # 6. Parse produces block and write to shared_state
+    # 6. Parse produces block（先不写 shared_state——empty-apology 判定前置）
     #    All tasks (including replan) keep their produces contract.
     #    Strategy 1: output contract unchanged — replan task produces same keys.
     #    When the task re-runs with a new query, it writes new produce values.
@@ -247,12 +283,40 @@ async def sub_agent_solve(
     # 超时截断可能留下未闭合的 [PRODUCES] 标记，清理残渣（闭合块已被 parse 移除）
     if "[PRODUCES]" in section_text:
         section_text = section_text.split("[PRODUCES]")[0].rstrip()
+
+    # 6b. 空道歉识别（用户决策：empty-apology 视同无内容，**不产 produces**）——
+    # 子任务诚实写了"收藏中没有相关内容"（有命中但都不对症），素材缺失是数据
+    # 问题，再重跑/改写 query 也检索不到。此处直接返回 coverage=empty 且
+    # **不写 shared_state**：下游依赖该 produces 键的任务经 missing_dependency
+    # 降级（solve_phase 不跑它），避免"上游空产出 → 下游也空跑一轮"的连环白跑
+    # 耗时；reflect 走 empty 分支不 replan；synthesize 判 missing 且无素材注入。
+    # 生成前 0 命中已早退（不调 LLM），本段收尾生成后场景。reflect 侧保留
+    # force-poor 拦截作未覆盖措辞的兜底。
+    try:
+        from omnibox_agent.services.creative_reflect import _is_empty_apology
+        if _is_empty_apology(section_text):
+            log.info("sub_agent_solve[%s]: empty-apology → coverage=empty, "
+                     "no produces written", task.id)
+            await _emit_step(reasoning_cb, "task",
+                             f"⚠ 子任务 {task.id} 主题在你的收藏中暂无内容（跳过）")
+            return SubResult(
+                sub_task_id=task.id,
+                section_text="",
+                confidence="normal",
+                coverage_status="empty",
+                sources=[],
+                dep_snapshot=dep_snapshot,
+            )
+    except Exception as e:
+        log.debug("sub_agent_solve[%s]: empty-apology check skipped: %r", task.id, e)
+
+    # 7. 写 produces（仅正常章节；empty-apology 已在上方早退，无产出）
     for key in task.produces:
         if key in produces_data:
             shared_state[key] = produces_data[key]
             log.debug("sub_agent_solve[%s]: wrote produces %s=%s", task.id, key, produces_data[key])
 
-    # 7. Compute confidence（v4.2: gate 已移除，无 gate_degraded 降级源）
+    # 8. Compute confidence（v4.2: gate 已移除，无 gate_degraded 降级源）
     confidence = "normal"
 
     # 思考面板：子任务完成（node.done 过程可视化）
@@ -531,9 +595,41 @@ async def run_variant_group(
         dict(ctx.input or {}),
         cfg.retrieval,
     )
+    items = list(pool.items or [])
+
+    # 精排 + 置信度过滤（用户决策：低置信不召回）——variant 背景池同样只收
+    # 高置信：retrieve_many 是未收口候选（无 rerank），298 条全量进
+    # ctx.variant_pool 会让 synthesize 的 sources/引用角标膨胀到数百条。
+    # 此处用主 query 精排，剔除 rerank_score < 阈值的低置信条目；
+    # 评论命中附尾（RRF 降权 + 附尾不变量），不做阈值剔除（同检索主路径）。
+    try:
+        mains = [it for it in items if not it.get("is_comment_match")]
+        comments = [it for it in items if it.get("is_comment_match")]
+        if mains and cfg.retrieval.rerank_enabled and cfg.retrieval.rerank_api_key:
+            from omnibox_agent.services.rerank_service import rerank
+            from omnibox_agent.services.ask_orchestrator import (
+                filter_by_combo_cutoff)
+            from omnibox_agent.services.quality_gate import combo_score
+            q = (base_qu.embedding_query
+                 or base_qu.resolved_query or main_query or "")
+            ordered = rerank(q, mains, top_n=len(mains))
+            # 组合分定序（用户决策 2026-09-07）：背景池与主路径同口径。
+            ordered.sort(key=combo_score, reverse=True)
+            cutoff = float(cfg.retrieval.rerank_combo_cutoff)
+            if cutoff > 0:
+                ordered, dropped = filter_by_combo_cutoff(
+                    ordered, cutoff, label="variant")
+                if dropped:
+                    log.info("variant combo cutoff %.2f dropped %d/%d",
+                             cutoff, dropped, dropped + len(ordered))
+            items = ordered + comments
+    except Exception as e:  # noqa: BLE001 —— fail-open 红线：异常保持 RRF 顺序
+        log.warning("run_variant_group: variant rerank/threshold failed (%s), "
+                    "keep RRF order", e)
+
     log.info("run_variant_group: %d pools → %d background docs",
-             len(subs), len(pool.items))
-    return pool.items
+             len(subs), len(items))
+    return items
 
 
 # ── Solve Phase (§9.3: wave-based scheduler) ────────────────────────────
@@ -654,8 +750,16 @@ async def solve_phase(
         async def _run_limited(t: SubTask) -> SubResult:
             async with _wave_sem:
                 override = overrides.get(t.id)
-                return await sub_agent_solve(t, shared_state, ctx, override,
-                                             reasoning_cb=reasoning_cb)
+                # 复用条件：query 未变（无 override 或 override 未改 query——
+                # regenerate（poor/violation）、stale rerun 属此类）+ 上一轮有缓存。
+                # re_retrieve / replan 携带 LLM 改写的新 query → 需重新检索。
+                cache = ctx.artifacts.get("solve_retrieval_cache") or {}
+                reuse = None
+                if (override is None or not (override.query or "").strip()):
+                    reuse = cache.get(t.id)
+                return await sub_agent_solve(
+                    t, shared_state, ctx, override,
+                    reasoning_cb=reasoning_cb, reuse_retrieval=reuse)
 
         batch = [_run_limited(t) for t in ready]
         solved = await asyncio.gather(*batch, return_exceptions=True)
@@ -972,8 +1076,11 @@ def _build_section_prompt(
     # 三期 §5.2：挂工具时追加外部信息出处规则（不进 references、不冒充收藏）。
     # 采纳规则与 QA 侧对齐：检索不足时应主动调用并采纳外部结果，不得回避。
     web_rule = (
-        "\n8. **外部补充信息（重要）**：当检索结果不足以完整回答查询时，"
-        "应主动调用工具获取外部补充；工具返回的内容来自外部互联网，不属于用户收藏，"
+        "\n8. **外部补充信息（重要）**：是否调用工具，判断依据是「信息是否足以完整回答」，"
+        "而不是「检索结果条数多少」。即使检索命中了多条内容，只要关键信息维度缺失或空洞"
+        "（如地点缺具体位置/避坑点、商品缺价格或同价位更高性价比推荐、缺营业时间/"
+        "最新政策/最新动态等），就应主动调用工具获取外部补充；反之，即使只命中一两条"
+        "但信息已样样俱全，则无需调用。工具返回的内容来自外部互联网，不属于用户收藏，"
         "但其中有价值的信息必须采纳融入正文，不得以「不属于收藏」为由回避该部分内容；"
         "采纳时以普通外链 `[文本](url)` 给出出处，严禁使用 content:// 链接、"
         "严禁表述为\"你收藏的\"，也不要提及工具调用过程本身"
@@ -989,9 +1096,13 @@ def _build_section_prompt(
         f"{'1. 只基于检索结果与工具返回的补充信息作答，不要编造未出现的信息' if web_tools else '1. 只基于检索结果作答，不要编造未出现的信息'}\n"
         f"2. 面向用户说话，直接给结论与内容，不要出现\"检索情况\"\"数据限制\"\""
         f"优化建议\"\"关键词\"等过程性、诊断性表述\n"
-        f"3. 只有当检索结果确实与查询完全无关时，才可简单说明\"这部分在你的收藏中暂时没有相关内容\"；"
-        f"只要检索结果与主题沾边（哪怕不够精确），就必须基于现有结果给出实质内容，"
-        f"不要用\"没有相关内容\"回避。若检索结果涵盖多个方面，尽量全面呈现\n"
+        f"3. **宽容匹配（重要）**：只要检索结果与主题沾边（哪怕不够精确、"
+        f"不含用户要的具体子类），就必须基于现有结果给出实质内容，严禁只用"
+        f"\"没有相关内容\"回避。若用户要的子类在收藏里没有、但存在主题相近的内容："
+        f"先简要说明「收藏里没有精确的 X」，再**列出最接近的相关内容**（逐条引用，"
+        f"用 content:// 超链接），并说明这些与用户要的差异，最后询问是否要看这些或"
+        f"按这些展开。不要整段只写\"没有\"，要给出近邻兜底。若检索结果涵盖多个"
+        f"方面，尽量全面呈现\n"
         f"4. 标记为『评论补充命中』的条目仅凭评论区命中，正文可能未直接涉及该主题；"
         f"引用时须以正文/摘要为准，评论信息只能作为辅助线索，不得当作条目正文内容描述\n"
         f"5. 内容连贯，言之有物{produces_str}\n"

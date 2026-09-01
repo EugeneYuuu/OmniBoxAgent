@@ -34,6 +34,9 @@ from omnibox_agent.services.retrieval_store import (
     count_with_filters,
     get_content_by_ids,
 )
+# 组合分（rrf_score × rerank_score）定序是收口层唯一权威口径，fit_budget /
+# finalize / retrieve_pipeline / variant 池共用同一函数，避免各点口径漂移。
+from omnibox_agent.services.quality_gate import combo_score
 
 log = logging.getLogger(__name__)
 
@@ -417,17 +420,46 @@ def retrieve_pipeline(
                 try:
                     from omnibox_agent.services.rerank_service import rerank
                     # rerank 服务内部把 relevance_score 写回 item["rerank_score"]
-                    # （0~1，不覆盖 rrf_score）；下游 fit_budget
-                    # 按 rerank_score 优先定序、缺省回退 rrf_score（quality_gate.py）。
+                    # （0~1，不覆盖 rrf_score）；随后按组合分
+                    # （rrf_score × rerank_score）定序——单信号各有病灶，
+                    # 相乘互相纠偏（quality_gate.combo_score docstring）。
                     ordered = rerank(search_query, cands, top_n=len(cands))
+                    # 组合分定序（用户决策 2026-09-07）：rerank 返回按
+                    # rerank_score 降序，此处重排为 combo 降序——后续
+                    # fit_budget / finalize 均按 combo 收口，口径一致。
+                    ordered.sort(key=combo_score, reverse=True)
                     # content_id 统一 str 化后再建集合：Chroma metadata 为 str、
                     # _extract_content_id 兜底为 int，混型会让 ordered_ids 集合与
                     # rest 里的 content_id 无法 match，导致 ordered 里的条目被
                     # rest 重复追加（同一内容出现两次）。fused 本身已由
                     # _rrf_fusion 的 dict 保证 content_id 唯一，此处只对齐类型。
                     ordered_ids = {str(it["content_id"]) for it in ordered}
-                    fused = ordered + [it for it in fused
-                                       if str(it["content_id"]) not in ordered_ids]
+                    # 组合分相对截断（用户决策 2026-09-07）——DAG sub-task
+                    # 检索直接消费本函数 fused_items，不经过 finalize_retrieval，
+                    # 必须在此处套同一截断（finalize 侧同口径）。
+                    # 相对截断替代绝对阈值（rerank_threshold）+ 固定 top N
+                    # （rerank_keep_top_n）：embedding-3 相似度被压缩在窄带
+                    # （0.36~0.65），绝对阈值 0.02 挡不住泛化 query 的无关尾
+                    # （无关 rerank 也 0.9 假高）；固定条数无法随池规模自适应。
+                    # 保留 combo ≥ max(combo) × rerank_combo_cutoff，5 query
+                    # 实测保留 7~16 条、无关混入 ≈ 1 条。
+                    cutoff = float(cfg.rerank_combo_cutoff)
+                    if cutoff > 0:
+                        # ⚠️ 剔除后直接以 ordered 为准：追加 rest 会把被过滤的
+                        # 低置信追加回来（rest 全是 combo<阈值 的）。
+                        # 但 fused 里的评论命中未参与精排（cands 已过滤），
+                        # 必须保留附尾（评论附尾不变量），否则被整体丢弃。
+                        ordered, _dropped = filter_by_combo_cutoff(
+                            ordered, cutoff, label="pipeline")
+                        if _dropped:
+                            log.info("retrieve_pipeline combo cutoff %.2f dropped %d/%d",
+                                     cutoff, _dropped, _dropped + len(ordered))
+                        comment_items = [it for it in fused
+                                         if it.get("is_comment_match")]
+                        fused = ordered + comment_items
+                    else:
+                        fused = ordered + [it for it in fused
+                                           if str(it["content_id"]) not in ordered_ids]
                     log.info("rerank applied: %d candidates reranked (limit_count=%s)",
                              len(ordered), limit_count)
                 except Exception as e:
@@ -488,6 +520,67 @@ def retrieve_pipeline(
 
 
 # ── 最终收口层（三阶段方案 §4：候选层之上的唯一收口点） ─────────────────
+
+
+def _rerank_score_histogram(items: list[dict], label: str) -> None:
+    """打一份精排分数分布（诊断用）：按 relevance_score 分桶统计。
+
+    观测阈值/相对截断砍掉的分段，用于调参（RE_RANK_THRESHOLD / KEEP_TOP_N）。
+    """
+    if not items:
+        return
+    buckets = [
+        (0.0, 0.01), (0.01, 0.02), (0.02, 0.05), (0.05, 0.1),
+        (0.1, 0.2), (0.2, 0.3), (0.3, 0.5), (0.5, 1.01),
+    ]
+    counts = {f"[{a:.2f},{b:.2f})" if b < 1.01 else f"[{a:.2f},1]": 0
+              for a, b in buckets}
+    for it in items:
+        s = float(it.get("rerank_score", 0.0))
+        for a, b in buckets:
+            if s >= a and s < b:
+                counts[f"[{a:.2f},{b:.2f})" if b < 1.01 else f"[{a:.2f},1]"] += 1
+                break
+    log.info("rerank score histogram [%s] n=%d %s", label, len(items), counts)
+
+
+def filter_by_combo_cutoff(
+    items: list[dict],
+    cutoff: float = 0.0,
+    *,
+    label: str = "",
+) -> tuple[list[dict], int]:
+    """按组合分相对截断（用户决策 2026-09-07，替代绝对阈值）。
+
+    保留 combo ≥ max(combo) × cutoff 的候选，其余剔除——不进
+    fused_items/引用角标、不给 LLM。仅对真正精排过的 item 生效
+    （rerank_score 缺省的 item 组合分回退 rrf_score，见 combo_score；
+    rerank 失败回退 RRF 的路径无 rerank_score，调用方按 fail-open
+    决定是否调用本函数）。cutoff ≤ 0 视为停用。
+
+    相对截断替代绝对阈值（rerank_threshold）+ 固定 top N（rerank_keep_top_n）
+    的原因见 retrieve_pipeline 精排块注释；5 query 实测（巴厘岛/上海面/
+    蔚来/巴厘岛美食/塞尔达）保留 7~16 条、无关混入 ≈ 1 条。
+
+    Returns:
+        (kept, dropped)
+    """
+    if not items or cutoff <= 0:
+        return items, 0
+    _rerank_score_histogram(items, label or "filter")
+    max_combo = max(combo_score(it) for it in items)
+    if max_combo <= 0:
+        return items, 0
+    cut_line = max_combo * cutoff
+    kept = [it for it in items if combo_score(it) >= cut_line]
+    dropped = len(items) - len(kept)
+    if dropped and label:
+        from omnibox_agent.core.trace_recorder import trace_event
+        trace_event("qa.combo_cutoff", phase="qa",
+                    data={"cutoff": cutoff, "max_combo": round(max_combo, 6),
+                          "cut_line": round(cut_line, 6),
+                          "kept": len(kept), "dropped": dropped, "label": label})
+    return kept, dropped
 
 
 def _merge_order_without_rerank(
@@ -592,9 +685,27 @@ def finalize_retrieval(
         try:
             from omnibox_agent.services.rerank_service import rerank
             ordered = rerank(search_query, mains, top_n=len(mains))
-            ordered_ids = {str(it["content_id"]) for it in ordered}
-            mains = ordered + [it for it in mains
-                               if str(it["content_id"]) not in ordered_ids]
+            # 低置信剔除（用户决策：低置信内容不召回）：精排 relevance_score
+            # 低于阈值的候选直接移除——不再出现在 fused_items/引用角标、不给
+            # LLM。仅对本次真正精排过的 item 生效（rerank 失败回退 RRF 的分支
+            # 无 rerank_score，fail-open 保持现状）。cutoff 0 视为停用。
+            # 组合分定序（用户决策 2026-09-07）：rerank 返回按 rerank_score
+            # 降序，此处重排为 combo 降序——后续 fit_budget 均按 combo 收口。
+            ordered.sort(key=combo_score, reverse=True)
+            cutoff = float(retrieval_cfg.rerank_combo_cutoff)
+            if cutoff > 0:
+                # ⚠️ 剔除后直接以 ordered 为准：追加 rest 会把被过滤的
+                # 低置信追加回来，等于没剔（rest 里全是 combo<阈值 的）。
+                ordered, dropped = filter_by_combo_cutoff(
+                    ordered, cutoff, label="finalize")
+                if dropped:
+                    log.info("finalize combo cutoff %.2f dropped %d/%d candidates",
+                             cutoff, dropped, dropped + len(ordered))
+                mains = ordered
+            else:
+                ordered_ids = {str(it["content_id"]) for it in ordered}
+                mains = ordered + [it for it in mains
+                                   if str(it["content_id"]) not in ordered_ids]
         except Exception as e:
             log.warning("finalize rerank fallback to unified order: %s", e)
             from omnibox_agent.core.trace_recorder import trace_event
@@ -608,21 +719,16 @@ def finalize_retrieval(
             semantic=intent_is_semantic and not time_listing)
 
     # 2.5 话题检索记忆排序微调（§19，问题③修复）：统一排序之后、截断之前——
-    # 乘 fit_budget 实际读取的权威排序分（rerank_score 优先，否则
-    # rrf_score），精排 / 统一重算 / 保序三条定序路径一视同仁，不再被
-    # 定序覆盖。软信号只换相近分条目；加权后按同一权威分重排，使微调
-    # 能影响截断边界。只改分不改成员；无 user_id 或无命中时零改动。
+    # 乘 fit_budget 实际读取的权威排序分（组合分 combo_score），精排 /
+    # 统一重算 / 保序三条定序路径一视同仁，不再被定序覆盖。软信号只换
+    # 相近分条目；加权后按同一权威分重排，使微调能影响截断边界。
+    # 只改分不改成员；无 user_id 或无命中时零改动。
     if user_id and mains:
         try:
             from omnibox_agent.services.retrieval_memory import apply_topic_boost
             if apply_topic_boost(mains, user_id,
                                  original_qu.resolved_query or ""):
-                def _boost_key(it: dict) -> float:
-                    rs = it.get("rerank_score")
-                    if rs is not None:
-                        return float(rs)
-                    return float(it.get("rrf_score", it.get("score", 0.0)) or 0.0)
-                mains.sort(key=_boost_key, reverse=True)
+                mains.sort(key=combo_score, reverse=True)
         except Exception:  # noqa: BLE001 —— 微调 best-effort
             pass
 
@@ -716,7 +822,15 @@ def _rrf_fusion(
     # 都贡献分数。标题和图片都匹配查询的内容天然比只匹配标题的排更前。
     for rank, item in enumerate(vector_results):
         cid = item["content_id"]
+        # RRF × 向量相似度（用户决策 2026-09-01）：纯 RRF 只编码排名、丢弃
+        # Chroma 相似度，rank 10 附近相邻名次分差仅 ~0.0001（k=60 调和衰减
+        # 扁平），相关/无关几乎同分（实测 印尼踩坑 rrf=0.0104 sim=0.4695 vs
+        # 那远山 rrf=0.0101 sim=0.4003）。乘上 sim 后相关全部前置、无关被压后，
+        # 分界清晰（相关 ≥0.0045 vs 无关 <0.0041）。sim 缺省（BM25 等）不乘。
         rrf = vector_weight / (k + rank + 1)
+        sim = float(item.get("score", 0.0) or 0.0)
+        if sim > 0:
+            rrf = rrf * sim
         scores[cid] = scores.get(cid, 0.0) + rrf
         # 合并 document：第一条（如 main）进 metadata，后续（如 media）的
         # document 补到 media_text / main_text，供 prompt 渲染。
@@ -745,6 +859,9 @@ def _rrf_fusion(
         for rank, item in enumerate(comment_results or []):
             cid = item["content_id"]
             rrf = comment_weight / (k + rank + 1)
+            sim = float(item.get("score", 0.0) or 0.0)
+            if sim > 0:
+                rrf = rrf * sim
             scores[cid] = scores.get(cid, 0.0) + rrf
             if cid not in metadata:
                 meta = dict(item)

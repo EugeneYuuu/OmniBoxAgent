@@ -133,13 +133,19 @@ def loop_gate_hit(
     *,
     degraded: bool = False,
 ) -> tuple[bool, str]:
-    """质量门判定（验收 #22）：是否进入检索循环。
+    """检索循环入口判定（用户决策 2026-09-07：去写死阈值，交 LLM 决策）。
 
-    前置：非降级、意图非计数类（COUNT/EXIST_CHECK 答案来自
-    count_with_filters，与候选数无关）、非时间列举（答案来自时间排序）。
-    want_classify（分类汇总）恰是欠召回高发段，允许进循环。
-    触发（任一）：去重后非评论候选数 < candidate_floor；
-    头部非评论候选向量相似度（粗召回自带 score 字段）< similarity_floor。
+    历史写死阈值（候选数 < candidate_floor / 相似度 < similarity_floor）已退役：
+    它们用条数/相似度代理"召回充分性"，抓不住"候选够多但主题没覆盖"的
+    空洞召回；且检索循环的工具只做收藏库内重搜，是否值得补搜应由
+    decide_next_action 的 LLM 按候选内容判断（stop / search / tool）。
+
+    本函数只保留与候选质量无关的结构性例外：
+      - degraded：检索降级 → 不进循环（fail-open）
+      - COUNT / EXIST_CHECK：答案来自 count_with_filters，与候选数无关
+      - 时间列举：答案来自时间排序
+    want_classify（分类汇总）欠召回高发，允许进循环。
+    其余语义检索一律返回 True（进循环），是否补搜由 LLM 决策。
     """
     if degraded:
         return False, "degraded"
@@ -147,43 +153,33 @@ def loop_gate_hit(
         return False, "count_intent"
     if _is_time_listing(qu):
         return False, "time_listing"
-
-    uniq = 0
-    top_score: float | None = None
-    seen: set[str] = set()
-    for it in items or []:
-        if it.get("is_comment_match"):
-            continue
-        cid = str(it.get("content_id"))
-        if cid in seen:
-            continue
-        seen.add(cid)
-        uniq += 1
-        if top_score is None:
-            top_score = float(it.get("score", 0) or 0)
-
-    if uniq < int(loop_cfg.candidate_floor):
-        return True, f"candidates<{loop_cfg.candidate_floor}"
-    if top_score is not None and top_score < float(loop_cfg.similarity_floor):
-        return True, f"top_score<{loop_cfg.similarity_floor}"
-    return False, "ok"
+    return True, "llm_decision"
 
 
 # ── 决策协议（§7 + P2 §18 受限工具动作） ────────────────────────────────
 
 DECISION_SYSTEM = (
-    "你是收藏问答系统的检索决策器。判断当前候选资料是否足够回答用户问题。\n"
-    "只输出一行 JSON，禁止输出任何其他内容：\n"
-    '{"action":"stop","reason":"资料已覆盖问题"}\n'
-    '{"action":"search","query":"改写后的检索词"}\n'
-    '{"action":"tool","tool":"工具名","args":{"参数":"值"}}\n'
-    '{"action":"batch","calls":[{"tool":"工具名","args":{...}},{"tool":"工具名","args":{...}}]}\n'
+    "你是收藏问答系统的检索决策器。判断当前候选资料是否足以回答用户问题，不足则决定补充方式。\n"
+    "本循环的工具只做收藏库内检索（换词重搜 / 平台时间过滤 / 计数 / 近邻扩展），"
+    "不补充收藏库外的信息——外部事实（位置/价格/避坑等）缺失由作答阶段的工具循环补充。\n"
+    "决策流程：先判断用户问题需要什么类型的结果，再检查当前候选是否已直接包含该结果。\n"
+    "问题需求 → 动作映射：\n"
+    "- 需要计数（多少条/几个）→ tool: count_search；\n"
+    "- 需要按平台过滤（B站/小红书/抖音等）→ tool: filtered_search(platform=...)；\n"
+    "- 需要按时间范围/时间排序 → tool: temporal_search 或 filtered_search(time_range=...)；\n"
+    "- 需要以某条内容扩展相似内容 → tool: expand_related(anchor_content_id=...)；\n"
+    "- 需要其他主题角度的更多候选 → search(改写后的检索词)；\n"
+    "- 候选已直接给出问题所需结果 → stop。\n"
+    "输出格式（严格遵守）：只输出一行 JSON，禁止任何其他文字或解释。\n"
+    "  action 字段只能是 stop / search / tool / batch 四个值之一；\n"
+    "  tool 动作必须是 {\"action\":\"tool\",\"tool\":\"工具名\",\"args\":{...}} 的形状，\n"
+    "  工具名只能取「可用工具」清单里的名字，绝不能把工具名写进 action 字段。\n"
     "要求：\n"
-    "- 仅当资料明显不足（答非所问/覆盖不了问题核心）时才继续检索；"
-    "query 必须是对原问题的改写或细化，且不得与已尝试检索词语义重复；\n"
-    "- 需要计数、平台/时间过滤、时间序列或以某条内容扩展相关内容时用工具；\n"
+    "- 需要统计/平台过滤/时间排序/近邻扩展时，优先用对应工具，不要用 search 碰运气；\n"
+    "- search 的 query 必须是对原问题的改写或细化，且不得与已尝试检索词语义重复；\n"
     "- batch 调用数不得超过剩余工具预算（见输入），超限整批拒绝；\n"
-    "- 资料已足时优先 stop。\n"
+    "- 候选已直接给出问题所需的具体结果时 stop（例如候选列表本身就是答案、或问题只是让推荐候选内已有内容）；"
+    "反之若问题要的是统计/过滤/时间/扩展结果，即使候选很多也必须调用对应工具。\n"
     "可用工具：\n{tool_protocol}"
 )
 
@@ -312,11 +308,42 @@ async def decide_next_action(
         f"已确认事实：{facts_txt}\n"
         + ("\n".join(budget_lines) if budget_lines else "")
     )
+    messages = [{"role": "system",
+                 "content": DECISION_SYSTEM.replace(
+                     "{tool_protocol}", tool_protocol_text())},
+                {"role": "user", "content": user}]
+
+    # 小模型优先（用户决策 2026-09-07）：决策任务形态简单（四选一动作 +
+    # 一句话改写），先用 intent_router 的 4B 小模型（复用其系统 key），
+    # 显著降成本/延迟；输出格式非法（字段错位/工具名塞进 action 等）时
+    # 回退默认大模型——保证不因换小模型而劣化决策质量。
+    small_model_enabled = bool(getattr(loop_cfg, "decision_small_model_enabled", True))
+    if small_model_enabled:
+        try:
+            from omnibox_agent.services.llm_langchain import generate as lg_generate
+            l2_cfg = get_config().intent_router
+            if l2_cfg.model_name and l2_cfg.api_key:
+                small_text = await lg_generate(
+                    messages,
+                    ai_config={"modelName": l2_cfg.model_name,
+                               "baseUrl": l2_cfg.base_url,
+                               "apiKey": l2_cfg.api_key},
+                    temperature=0.2,
+                    max_tokens=loop_cfg.decision_max_tokens,
+                    no_thinking=True,
+                )
+                small_dec = _parse_decision(small_text, tried_queries)
+                if small_dec.get("action") != "invalid":
+                    log.info("decision small-model: action=%s (fallback skipped)",
+                             small_dec.get("action"))
+                    return small_dec
+                log.warning("decision small-model invalid (%s), falling back to big model",
+                            small_dec.get("reason"))
+        except Exception as e:  # noqa: BLE001 —— 小模型异常回退大模型
+            log.warning("decision small-model failed (%s), falling back to big model", e)
+
     text = await generate(
-        [{"role": "system",
-          "content": DECISION_SYSTEM.replace(
-              "{tool_protocol}", tool_protocol_text())},
-         {"role": "user", "content": user}],
+        messages,
         temperature=0.2,
         max_tokens=loop_cfg.decision_max_tokens,
         no_thinking=True,

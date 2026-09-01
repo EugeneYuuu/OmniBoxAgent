@@ -38,8 +38,18 @@ from omnibox_agent.agent.orchestration.intent_recognizer import (
 )
 from omnibox_agent.models.ask import RefItem
 from omnibox_agent.core.config import get_config
+from omnibox_agent.core.trace_recorder import get_llm_calls
 
 log = logging.getLogger(__name__)
+
+
+def _done_llm_calls(ctx: Any) -> int:
+    """done 帧 llm_calls：recorder 精确计数优先（含检索侧/线程池/sub-agent
+    里经 llm_langchain 统一入口的 LLM 调用），无活跃 recorder（如 eval）时
+    回退 ctx.llm_call_count。避免 QA/会话/恢复管线因从不累加 ctx 而恒显 0。
+    """
+    n = get_llm_calls()
+    return n if n else (getattr(ctx, "llm_call_count", 0) or 0)
 
 # ---- NDJSON event formatting ----
 
@@ -382,7 +392,7 @@ async def stream_qa_pipeline(
     elapsed = round(time.monotonic() - t_start, 2)
     metadata = {
         "confidence": "normal",
-        "llm_calls": ctx.llm_call_count,
+        "llm_calls": _done_llm_calls(ctx),
         "elapsed_s": elapsed,
     }
     if rs_qa.total_chars:
@@ -868,7 +878,7 @@ async def stream_conversation_pipeline(
     elapsed = round(time.monotonic() - t_start, 2)
     metadata = {
         "confidence": "normal",
-        "llm_calls": ctx.llm_call_count,
+        "llm_calls": _done_llm_calls(ctx),
         "elapsed_s": elapsed,
         "conversation_memory": True,
         "retrieved_items": len(items),
@@ -1023,7 +1033,7 @@ async def _stream_creative_run(
     metadata = {
         "pipeline": "creative",
         "confidence": response.get("confidence", "normal"),
-        "llm_calls": ctx.llm_call_count,
+        "llm_calls": _done_llm_calls(ctx),
         "elapsed_s": round(ctx.elapsed(), 2),
         "creative_rounds": ctx.metrics.get("creative_rounds", 0),
     }
@@ -1575,7 +1585,7 @@ async def _simple_resume(
     elapsed = round(time.monotonic() - t_start, 2)
     metadata = {
         "confidence": "normal",
-        "llm_calls": ctx.llm_call_count,
+        "llm_calls": _done_llm_calls(ctx),
         "elapsed_s": elapsed,
         "resumed_from_clarify": True,
     }

@@ -363,8 +363,15 @@ def _is_empty_apology(text: str) -> bool:
       "我的收藏里暂时没有专门对应这份主题的清单"
       "这部分在你的收藏中暂时没有相关内容"
       "关于XX，收藏中暂时没有相关内容"
+
+    宽容匹配（用户决策 2026-09-07）：若文本里出现 content:// 链接，说明
+    LLM 实际引用了收藏条目——这是"近邻兜底"（收藏无精确主题、但给出了
+    最接近的相关内容），不是纯空道歉，不应判 empty（否则会把有价值的
+    兜底内容也当成"没有相关内容"丢掉）。
     """
     if not text:
+        return False
+    if "content://" in text:
         return False
     patterns = [
         "没有相关",        # 没有相关内容 / 没有相关笔记
@@ -376,6 +383,19 @@ def _is_empty_apology(text: str) -> bool:
         "没有找到",        # 没有找到相关
         "没有专门",        # 没有专门对应这份主题
         "有点遗憾",        # 结尾的遗憾话术
+        # ── 扩展（用户决策：empty-apology 不触发 replan，覆盖措辞越全越好）──
+        "没找到",          # 没找到相关的
+        "未找到",          # 未找到相关笔记
+        "没搜到",          # 没搜到相关内容
+        "未收录",          # 收藏里未收录
+        "没有收录",        # 没有收录相关
+        "还没有",          # 收藏里还没有相关（如"暂时还没找到"）
+        "没有太多",        # 没有太多相关
+        "没太多",          # 没太多相关
+        "没有较为",        # 没有较为充分的相关内容
+        "没有特别相关",    # 没有特别相关的内容
+        "这部分在",        # 这部分在你的收藏中...
+        "在我的收藏",      # 在我的收藏中没有/暂无...
     ]
     return any(p in text for p in patterns)
 
@@ -519,11 +539,11 @@ async def _build_replan_actions(
 
         # Check compliance
         if compliance.get(tid) == "violation":
-            actions[tid] = SubTaskOverride(
-                mode="regenerate",
-                feedback="内容违反约束条件，请修正后重新生成",
-                strategy=1,
-            )
+            # 用户决策（2026-09-01）：violation → regenerate 不改 query，检索素材
+            # 不变，重生成无信息增益（白花 25-65s）。直接保留本节，交 synthesize。
+            # 缺失的 produces 由 solve 的 graceful degradation 兜底（下游无依赖照跑）。
+            replanned_set.add(tid)
+            log.info("Reflect: task %s violation → skip regenerate (query unchanged)", tid)
             continue
 
         # Check quality / hallucination
@@ -537,26 +557,15 @@ async def _build_replan_actions(
             # 故不再重跑，保留诚实表述交 synthesize 以「这部分暂无相关内容」收尾。
             if result and result.section_text and _is_empty_apology(result.section_text):
                 continue
-            # 一次性重生成护栏（性能优化）：非 empty-apology 的 poor 任务只重生成
-            # 一次。若重生成后仍 poor（收藏素材受限，如"老字号"0 条，重跑不会变好），
-            # 不再二次重跑（每轮白花 25-65s，实测 3 轮循环全靠 convergence 兜底停）。
-            # 可修复的任务重生成一次后 quality 转 good，guard 只在仍 poor 时拦截，
-            # 不误伤正常修复路径。
-            if tid in replanned_set:
-                continue
-            feedback = "内容质量不足，请补充具体信息"
-            if hall and hall.has_hallucination:
-                feedback = (
-                    f"检测到幻觉: 未支撑实体={hall.unsupported_entities[:3]}, "
-                    f"数值不匹配={hall.number_mismatches[:3]}. "
-                    "请仅基于检索来源重新生成，不要编造信息"
-                )
-            actions[tid] = SubTaskOverride(
-                mode="regenerate",
-                feedback=feedback,
-                strategy=1,
-            )
+            # 用户决策（2026-09-01）：poor → regenerate 不改 query（检索素材不变，
+            # 模型面对同样素材 + 一句 feedback 产出不会实质变好），整段跳过——
+            # 不重跑子任务、不复用检索重生成，直接保留本节交 synthesize。
+            # 只对「检索条件真实变化」的 sparse（re_retrieve）/ replan（new_query）
+            # 触发重跑——那才有信息增益。current 版章节若含幻觉标记，由 synthesize
+            # 的 prompt 规则与外部采纳规则兜底（现状防编造口径，gating 已移除）。
             replanned_set.add(tid)
+            log.info("Reflect: task %s quality=poor%s → skip regenerate (query unchanged)",
+                     tid, f" hallucination={hall.unsupported_entities[:2]}" if (hall and hall.has_hallucination) else "")
 
     # LLM-based strategy classification for empty tasks
     if empty_task_ids and original_query:

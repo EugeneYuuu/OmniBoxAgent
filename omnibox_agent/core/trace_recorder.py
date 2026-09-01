@@ -127,6 +127,12 @@ class TraceRecorder:
         self.dropped_events = 0
         self.status = "running"  # running | done | error（§3.3 状态机）
         self.error_msg: str | None = None
+        # LLM 调用只读计数：存对象属性而非 ContextVar——DAG 的 LLM 调用经常
+        # 发生在 run_blocking 线程 / 异步子任务副本里，ContextVar.set() 只写
+        # 当前上下文副本，主请求协程的 get_llm_calls() 永远读 0（ask_trace.
+        # llm_calls 恒失真的根因）。对象引用跨上下文共享（add_event 同款），
+        # 任何上下文累加主请求都能读到。
+        self.llm_calls = 0
         # 终态主记录字段（§3.3 ask_trace 列）
         self.route: str | None = None          # ask | dag
         self.complexity: str | None = None     # simple | complex
@@ -177,7 +183,7 @@ class TraceRecorder:
             "query": self.query,
             "status": self.status,
             "error_msg": self.error_msg,
-            "llm_calls": get_llm_calls(),
+            "llm_calls": self.llm_calls,
             "duration_ms": int(time.time() * 1000) - self.started_at_ms,
             "started_at_ms": self.started_at_ms,
             "events": [e.to_dict() for e in self.events],
@@ -190,7 +196,6 @@ class TraceRecorder:
 _active_recorder: contextvars.ContextVar[TraceRecorder | None] = contextvars.ContextVar(
     "ask_trace_recorder", default=None
 )
-_llm_calls: contextvars.ContextVar[int] = contextvars.ContextVar("ask_trace_llm", default=0)
 
 
 # ---- Trace 生命周期 ----
@@ -210,7 +215,6 @@ def begin_trace(
         session_id=session_id,
         query=query,
     )
-    _llm_calls.set(0)
     _active_recorder.set(recorder)
     return recorder
 
@@ -226,7 +230,6 @@ def end_trace() -> dict[str, Any] | None:
     if recorder is None:
         return None
     _active_recorder.set(None)
-    _llm_calls.set(0)
     return recorder.summary()
 
 
@@ -262,11 +265,18 @@ def trace_event(
 
 
 def incr_llm() -> None:
-    """llm 只读计数器 +1（§1.3 A6：每请求重置、仅累加，不改变调用行为）。"""
-    if _active_recorder.get() is not None:
-        _llm_calls.set(_llm_calls.get() + 1)
+    """llm 只读计数器 +1（§1.3 A6：每请求重置、仅累加，不改变调用行为）。
+
+    计数落在 recorder 对象属性上：DAG 的 LLM 调用可能发生在 run_blocking
+    线程/异步子任务副本里（ContextVar 副本隔离会丢计数），对象引用跨上下文
+    共享，任何上下文累加主请求都能读到。
+    """
+    r = _active_recorder.get()
+    if r is not None:
+        r.llm_calls += 1
 
 
 def get_llm_calls() -> int:
-    """读取当前上下文的 llm 只读计数。"""
-    return _llm_calls.get()
+    """读取当前请求的 llm 只读计数（recorder 对象属性，跨上下文一致）。"""
+    r = _active_recorder.get()
+    return r.llm_calls if r is not None else 0

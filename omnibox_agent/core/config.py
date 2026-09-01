@@ -113,6 +113,8 @@ class RetrievalConfig:
     rerank_enabled: bool = True
     rerank_api_url: str = "https://api.siliconflow.cn"
     rerank_api_key: str = ""
+    # bge-reranker-v2-m3 标准版（用户决策 2026-09-07 回退：Pro 版 10 query
+    # 边界样本实测 70 条仅 1 条判定分歧且方向反向，无可度量收益，成本无差异）。
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
     # 精排候选上限（自设防线值：官方未标注 documents 上限，真实约束是 TPM 计费）。
     # 门控同时要求 limit_count ≤ 该值，防止"rerank 前 100 + RRF 余量"混合序。
@@ -120,6 +122,25 @@ class RetrievalConfig:
     # HTTP 显式超时：retrieve_pipeline 跑在 run_blocking 有界线程池（8 ticket），
     # 无超时的慢调用会占住线程位（ExecutorBusyError 风险，§4.9）。
     rerank_timeout_s: float = 5.0
+    # 精排置信度阈值（relevance_score 0~1）：低于此分的候选视为与查询不相关，
+    # 在收口层直接剔除——不进引用角标、不给 LLM（"低置信不召回"，用户决策）。
+    # 仅对本次真正走精排的候选生效（rerank 失败回退 RRF 时无此分，fail-open
+    # 保持现状）；0 = 不启用（历史行为）。
+    rerank_threshold: float = 0.02
+    # 精排后相对截断：即使候选都过绝对阈值（泛化 query 大量弱相关命中也会过
+    # 0.02），也只保留相对最强的 top N——砍掉长尾弱相关，控制 fused/引用规模。
+    # 0 = 不截断（只靠绝对阈值）。
+    # ⚠️ 2026-09-07 起被 rerank_combo_cutoff 取代（组合分相对截断）：
+    #   绝对阈值（0.02）在 embedding-3 窄带相似度下失效——相关 rerank 分与
+    #   无关 rerank 分都被压在 0.4~0.9 且互相重叠，0.02 挡不住泛化 query 的
+    #   无关尾；固定 top N 又无法随池规模自适应。保留字段仅兼容旧 env。
+    rerank_keep_top_n: int = 50
+    # 组合分相对截断系数（用户决策 2026-09-07，取代 rerank_threshold +
+    # rerank_keep_top_n）：combo = rrf_score × rerank_score，保留
+    # combo ≥ max(combo) × 该值 的候选，其余剔除。相对截断按本池最强信号
+    # 自适应，5 query 实测（巴厘岛/上海面/蔚来/巴厘岛美食/塞尔达）：
+    # 保留 7~16 条、无关混入 ≈ 1 条。0 = 不截断（保留全量，历史行为）。
+    rerank_combo_cutoff: float = 0.10
     # 单文档送精排的字符截断，控 input_tokens 计费。
     rerank_doc_max_chars: int = 2000
     # 失败重试次数上限（指数退避）。必须严格限死——重试会让单个请求占住
@@ -456,10 +477,16 @@ class RetrievalLoopConfig:
     resume_max_additional_searches: int = 1  # resume 场景补检上限（§8.2）
     max_results_per_search: int = 5         # 单次补检并入合并池的候选条数上限
     decision_max_tokens: int = 512          # 决策 LLM max_tokens
+    # 决策模型小模型优先（用户决策 2026-09-07）：decide_next_action 先用
+    # intent_router 的 4B 小模型（复用其系统 key），格式非法时回退默认大模型。
+    # 决策任务（四选一动作 + 一句话改写）形态简单，实测 4B 动作一致率 87.5%。
+    decision_small_model_enabled: bool = True
     per_search_deadline_s: int = 15         # 单轮（决策+检索）超时
     total_deadline_s: int = 30              # 整个循环超时
-    candidate_floor: int = 3                # 质量门：去重后非评论候选数下限（§6）
-    similarity_floor: float = 0.30          # 质量门：头部非评论候选向量相似度下限（§6）
+    # ⚠️ 2026-09-07 起退役（用户决策）：loop_gate_hit 不再用条数/相似度阈值，
+    # 一律交 decide_next_action 的 LLM 判断召回充分性。字段保留仅兼容旧 env。
+    candidate_floor: int = 3                # [已废弃] 质量门：候选数下限
+    similarity_floor: float = 0.30          # [已废弃] 质量门：相似度下限
     finalize_max_items: int = 50            # 收口截断上限，约束 SQL 详情行数（§4）
 
 
@@ -613,6 +640,9 @@ def load_config() -> Config:
             rerank_model=os.getenv("RERANK_MODEL", "BAAI/bge-reranker-v2-m3"),
             rerank_max_candidates=int(os.getenv("RERANK_MAX_CANDIDATES", "100")),
             rerank_timeout_s=float(os.getenv("RERANK_TIMEOUT_S", "5.0")),
+            rerank_threshold=_parse_float_env(os.getenv("RETRIEVAL_RERANK_THRESHOLD"), 0.02),
+            rerank_keep_top_n=int(os.getenv("RERANK_KEEP_TOP_N", "50")),
+            rerank_combo_cutoff=_parse_float_env(os.getenv("RERANK_COMBO_CUTOFF"), 0.10),
             rerank_doc_max_chars=int(os.getenv("RERANK_DOC_MAX_CHARS", "2000")),
             rerank_max_retries=int(os.getenv("RERANK_MAX_RETRIES", "1")),
             tag_boost_factor=float(os.getenv("TAG_BOOST_FACTOR", "0.15")),
@@ -731,6 +761,7 @@ def load_config() -> Config:
             resume_max_additional_searches=int(os.getenv("RETRIEVAL_LOOP_RESUME_MAX_ADDITIONAL_SEARCHES", "1")),
             max_results_per_search=int(os.getenv("RETRIEVAL_LOOP_MAX_RESULTS_PER_SEARCH", "5")),
             decision_max_tokens=int(os.getenv("RETRIEVAL_LOOP_DECISION_MAX_TOKENS", "512")),
+            decision_small_model_enabled=os.getenv("RETRIEVAL_LOOP_SMALL_MODEL", "true").lower() == "true",
             per_search_deadline_s=int(os.getenv("RETRIEVAL_LOOP_PER_SEARCH_DEADLINE_S", "15")),
             total_deadline_s=int(os.getenv("RETRIEVAL_LOOP_TOTAL_DEADLINE_S", "30")),
             candidate_floor=int(os.getenv("RETRIEVAL_LOOP_CANDIDATE_FLOOR", "3")),

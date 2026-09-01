@@ -3,7 +3,8 @@
 设计（RAG_TWO_STAGE_RETRIEVAL_DESIGN.md §4）：
   - 云端 HTTP rerank，粗召回（ChromaDB 向量）之后、eff_top_n 截取之前。
   - 每条候选写回 item["rerank_score"]（relevance_score，0~1），不覆盖 rrf_score
-    （方案 B：下游 fit_budget 按 rerank_score 定序、降级回退 rrf_score）。
+    （用户决策 2026-09-07：下游按组合分 combo = rrf_score × rerank_score 定序
+    截断——单信号各有病灶，相乘互相纠偏；rerank_score 缺省回退 rrf_score）。
   - 缓存按 (rerank_model, query_hash) → {document 内容哈希: score} 对齐——relevance
     是 (model, query, document) 的确定性函数，与候选池顺序/批次无关，收藏库更新后
     index 映射会把分数安到错误条目上，内容哈希不会。
