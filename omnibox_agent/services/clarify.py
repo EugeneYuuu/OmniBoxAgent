@@ -22,7 +22,7 @@ from collections import OrderedDict
 
 from omnibox_agent.core.config import get_config
 from omnibox_agent.models.query import Intent
-from omnibox_agent.services.llm_service import _call_llm, disable_thinking
+from omnibox_agent.services.llm_service import _call_llm
 
 log = logging.getLogger(__name__)
 
@@ -219,6 +219,106 @@ class ClarifySessionCounter:
         if pruned > 0:
             log.debug("Pruned %d clarify session counters (%d remaining)",
                       pruned, len(_session_counts))
+
+
+class IntentClarifyCounter:
+    """意图识别澄清专用计数（与 ClarifySessionCounter **完全独立**，技术方案 §6.5）。
+
+    反馈 #6 / #8：意图识别澄清（路由前澄清）复用一个全新计数器，不共用
+    ClarifySessionCounter（后者是路由后管线内澄清专用，完全不动）。
+
+    - key 前缀 `intent:` 区分两类计数，避免与 ClarifySessionCounter 冲突。
+    - total 默认 2（与 §6.3 澄清降级上限对齐）：意图澄清达 2 次即降级
+      「带澄清的尽力回答」。
+    - 意图识别澄清发生在路由前、只有单一澄清点（无 qa/plan/reflect/synthesize
+      分节点概念），故只计 total，不设分节点上限。
+
+    线程安全；LRU 逐出 + 按 TTL 过期（与 ClarifySessionCounter 同构）。
+    """
+
+    DEFAULT_TOTAL_CAP = 2          # 与 §6.3 降级上限对齐
+    _MAX_SESSIONS = 10000
+    _PRUNE_INTERVAL_S = 3600
+    _DEFAULT_TTL_S = 24 * 3600
+
+    def __init__(self, total_cap: int | None = None):
+        self.total_cap = total_cap or self.DEFAULT_TOTAL_CAP
+        self._lock = threading.Lock()
+        self._counts: "OrderedDict[str, tuple[int, float]]" = OrderedDict()
+        self._last_prune = _time.monotonic()
+
+    def get_state(self, session_id: str | None) -> dict:
+        """读取计数快照。无 id / 不存在 → 返回空态（is_ephemeral=True）。"""
+        if not session_id:
+            return {"total": 0, "is_ephemeral": True}
+        with self._lock:
+            self._maybe_prune()
+            entry = self._counts.get(session_id)
+            now = _time.monotonic()
+            if entry is None:
+                return {"total": 0, "is_ephemeral": False}
+            total, ts = entry
+            if now - ts > self._DEFAULT_TTL_S:
+                self._counts.pop(session_id, None)
+                return {"total": 0, "is_ephemeral": False}
+            self._counts.move_to_end(session_id)
+            return {"total": total, "is_ephemeral": False}
+
+    def get(self, session_id: str | None) -> int:
+        """兼容接口：返回 total 计数。"""
+        return self.get_state(session_id)["total"]
+
+    def try_incr(self, session_id: str | None) -> dict | None:
+        """原子「检查上限 + 占位 +1」。达 total_cap 返回 None（放弃澄清，降级作答）。
+
+        无 session_id → 返回临时快照（不落库，语义同 ClarifySessionCounter）。
+        """
+        if not session_id:
+            return {"total": 1, "is_ephemeral": True}
+        with self._lock:
+            self._maybe_prune()
+            entry = self._counts.get(session_id)
+            now = _time.monotonic()
+            total = 0 if entry is None or (now - entry[1] > self._DEFAULT_TTL_S) else entry[0]
+            if total >= self.total_cap:
+                return None
+            total += 1
+            self._counts[session_id] = (total, now)
+            self._counts.move_to_end(session_id)
+            while len(self._counts) > self._MAX_SESSIONS:
+                self._counts.popitem(last=False)
+            return {"total": total, "is_ephemeral": False}
+
+    def reset(self, session_id: str | None) -> None:
+        """新提问重置该链路的意图澄清计数。"""
+        if not session_id:
+            return
+        with self._lock:
+            self._counts.pop(session_id, None)
+
+    def clear(self) -> None:
+        """仅用于测试 / 手工重置。"""
+        with self._lock:
+            self._counts.clear()
+
+    def _maybe_prune(self) -> None:
+        """调用方需持锁。定期清理 TTL 过期条目。"""
+        now = _time.monotonic()
+        if now - self._last_prune < self._PRUNE_INTERVAL_S:
+            return
+        self._last_prune = now
+        stale = [sid for sid, (_, ts) in self._counts.items()
+                 if now - ts > self._DEFAULT_TTL_S]
+        for sid in stale:
+            self._counts.pop(sid, None)
+        while len(self._counts) > self._MAX_SESSIONS:
+            self._counts.popitem(last=False)
+
+
+# 模块级单例：意图识别澄清计数必须在进程内跨请求持久（同一 OrderedDict）。
+# IntentClarifyCounter 的 _counts 是实例属性，故此处持有一个全局实例供路由层
+# 共享；测试仍可自行 new 实例，互不影响。
+intent_clarify_counter = IntentClarifyCounter()
 
 
 class ClarifyDecision:
@@ -560,13 +660,24 @@ def build_clarify_context(
     qu = {}
     if qu_result is not None:
         try:
-            qu = {
+            # 完整 QU 快照（三阶段方案 §8.3）：resume 重建 QU 需要全部检索
+            # 相关字段，旧版只存 5 字段会丢失 platform/时间窗/条数等过滤条件。
+            # embedding_query 不入快照——重建时按清洗规则再生。
+            qu = _jsonable({
                 "intent": getattr(qu_result, "intent", None),
                 "resolved_query": getattr(qu_result, "resolved_query", "") or "",
                 "explicit_limit": bool(getattr(qu_result, "explicit_limit", False)),
                 "want_classify": bool(getattr(qu_result, "want_classify", False)),
                 "classify_by": getattr(qu_result, "classify_by", None),
-            }
+                "platform": getattr(qu_result, "platform", None),
+                "tags": list(getattr(qu_result, "tags", []) or []),
+                "time_range_start": getattr(qu_result, "time_range_start", None),
+                "time_range_end": getattr(qu_result, "time_range_end", None),
+                "limit_count": getattr(qu_result, "limit_count", None),
+                "exclude_platform": bool(getattr(qu_result, "exclude_platform", False)),
+                "recency": bool(getattr(qu_result, "recency", False)),
+                "keywords": list(getattr(qu_result, "keywords", []) or []),
+            })
         except Exception:
             qu = {}
 
@@ -623,102 +734,9 @@ def _is_conversation_referential(query: str) -> bool:
     直接跳过 judge（零 LLM 成本，§4.2 前置过滤）。
 
     v3/R9 起仅作为**零成本短路**：命中直接判 true（不调 LLM）；未命中的
-    模糊地带交给 judge_conversation_referential 做语义判定，不再依赖枚举覆盖。
+    模糊地带由统一意图识别器做语义判定（needs_resolution），本规则只做快筛。
     """
     return bool(_CONVERSATION_REFERRAL_RE.search(query or ""))
-
-
-async def judge_conversation_referential(
-    query: str,
-    history: list,
-    ai_config: dict | None,
-    *,
-    rule_hint: bool | None = None,
-) -> dict:
-    """R9：语义判定「查询是否指向当前会话自身内容」+「是否需要结合检索」。
-
-    替代关键词枚举：用户表达会话指代的方式千变万化（「上面说的什么」
-    「你刚才那套方案」「我们聊到哪了」「第二次讲的那部分」…），枚举永远
-    有漏网之鱼。这里用 LLM-as-a-Judge 做语义判断。
-
-    返回 {"referential": bool, "need_retrieval": bool, "source": str, "resolved_query": str}：
-      referential   = 查询是否指向会话自身内容（上一轮回答/最近对话）
-      need_retrieval= 若是会话指代，是否需要结合收藏库检索补充细节
-                     （「总结上面的内容」不需要；「上面说的那家店在哪」需要；
-                      「第三点有哪些推荐的」需要——用户索要该点的实际内容）
-      resolved_query= need_retrieval=True 时，LLM 结合最近对话把编号/指代消解成
-                      **可检索的独立查询**（「第三点有哪些推荐的」+ 上轮回答
-                      「1.美食 2.旅行 3.AI/职场」→「AI/职场 相关收藏推荐」），
-                      供向量检索使用；无需检索时为 ""。
-      source        = "rule" | "llm"（判定来源，审计用）
-
-    短路优化：rule_hint=True（正则命中强信号）→ 直接 referential=True，
-    不调 LLM（省一次调用）；否则才走 LLM。LLM 失败/无历史 → 回退规则结果，
-    保证行为不退化。
-    """
-    cfg = get_config().clarify
-    rule_hit = rule_hint if rule_hint is not None else _is_conversation_referential(query)
-    if rule_hit:
-        return {"referential": True, "need_retrieval": True, "source": "rule",
-                "resolved_query": ""}
-
-    # 无对话历史 → 不可能是会话指代（无「上面」可指）
-    if not history:
-        return {"referential": False, "need_retrieval": False, "source": "rule",
-                "resolved_query": ""}
-
-    recent = _history_brief(history)
-    system = (
-        "你是 OmniHub Ask 的查询意图判定器。用户基于自己的私人收藏库提问，"
-        "系统会展示一段**最近对话**（用户与助手的问答记录）。\n"
-        "请判断用户的新查询是否**指向会话自身内容**——即用户在问上一轮回答/"
-        "最近对话里说过的东西（含指代词、省略主语、追问上文、编号指代、回指上文"
-        "某一部分等），而不是在问收藏库里的新内容。\n"
-        "【判定要点】\n"
-        "- referential=true：查询明显指代会话历史（含指代词、省略主语、追问上文、"
-        "编号指代、回指上文某一部分）\n"
-        "- 若 referential=true，再判断 need_retrieval：用户是否想**看到/获得**该内容"
-        "的实际条目（如要求列出、推荐、给出具体内容、地址、详情等）？想获得实际内容 → "
-        "need_retrieval=true；只是回顾/复述/总结刚才说过的话 → need_retrieval=false。\n"
-        "- 若 need_retrieval=true，必须给出 resolvedQuery：结合最近对话把编号/指代"
-        "消解成**可独立检索的查询词**。\n"
-        "  **编号指代必须消解成主题词**：当用户以编号指代上轮回答中的某一要点时，"
-        "应结合上轮列出的要点找到该编号对应的主题名，作为 resolvedQuery；"
-        "**禁止保留『第几点』等编号原文**——编号在向量检索里没有语义。\n"
-        "  **指代某条具体内容（如上面提的某条/某家店）** → resolvedQuery 用上轮"
-        "提到的主题名/名称，不能是指代原文。\n"
-        "  need_retrieval=false 时 resolvedQuery 为空字符串。\n"
-        "- 拿不准时 referential 偏向 false（宁可按普通收藏库查询处理，也不要误吞）。\n"
-        "输出严格 JSON：{{\"referential\": bool, \"need_retrieval\": bool, \"resolvedQuery\": str}}"
-    )
-    user = f"【最近对话】\n{recent or '（无）'}\n\n【用户新查询】\n{query}"
-    try:
-        raw = await _call_llm(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            ai_config=ai_config,
-            model=(ai_config or {}).get("modelName") or cfg.judge_model,
-            temperature=0.1,
-            max_tokens=cfg.judge_max_tokens,
-            response_format={"type": "json_object"},
-            no_thinking=True,
-        )
-    except Exception as e:
-        log.warning("Conversation-referential judge LLM failed, rule fallback: %s", e)
-        return {"referential": False, "need_retrieval": False, "source": "rule",
-                "resolved_query": ""}
-
-    parsed = _parse_judge(raw)
-    if parsed is None:
-        return {"referential": False, "need_retrieval": False, "source": "rule",
-                "resolved_query": ""}
-    ref = bool(parsed.get("referential", False))
-    need_retr = bool(parsed.get("need_retrieval", False)) if ref else False
-    resolved = str(parsed.get("resolvedQuery") or "").strip() if need_retr else ""
-    return {"referential": ref, "need_retrieval": need_retr, "source": "llm",
-            "resolved_query": resolved}
 
 
 def _should_skip_judge(
@@ -762,12 +780,75 @@ def _should_skip_judge(
 
 # ── LLM 判定 ──
 
+
+async def _judge_need_fast(query: str, phase: str, supplement: str = "") -> bool | None:
+    """两步走 · 第一步：小模型快速判定 need（性能优化）。
+
+    大模型完整判定实测 ~13s（DeepSeek-V4-Flash 流式生成 5 选项 + fallbackAnswer，
+    约 850 字符）。而大量请求 judge 的结果是不澄清（need=false）——先用与 L2 同款
+    的 4B 小模型（系统 key，实测 ~4s 内、纯 need 判定更快）做二分类预判，
+    need=false 直接短路，省掉整次大模型调用。
+
+    返回：
+      - True  : 小模型判定需要澄清 → 调用方继续走大模型完整判定（生成措辞）
+      - False : 小模型判定不需要 → 调用方直接返回不澄清
+      - None  : 小模型不可用/调用失败/输出不可解析 → 调用方回退大模型（旧行为）
+
+    保守回退（绝不因小模型偷懒而漏澄清）：
+      - supplement 非空（resume 场景，要判断用户补充是否已解决歧义）→ None
+      - 无系统 key / 调用异常 / JSON 解析失败 / need 非 bool → None
+      - 小模型 confidence 低于阈值 → 视为不需要（与主判定 confidence 门控一致）
+    """
+    try:
+        cfg = get_config()
+        ir = cfg.intent_router
+        small_key = ir.api_key or cfg.rerank_api_key
+        if not small_key or not ir.model_name or not ir.base_url:
+            return None
+        if supplement:
+            return None
+        system = (
+            "你是澄清判定器。判断用户查询在当前阶段是否需要向用户追问一次。"
+            "只需要判断 need，不要生成问题或选项。"
+            '输出严格 JSON：{"need": bool, "confidence": 0-1}'
+        )
+        user = (
+            f"用户查询：{query}\n当前阶段：{phase}\n"
+            "请判断是否需要向用户澄清一次。"
+        )
+        raw = await _call_llm(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            ai_config={
+                "apiKey": small_key,
+                "baseUrl": ir.base_url,
+                "modelName": ir.model_name,
+            },
+            temperature=0.0,
+            max_tokens=96,
+            response_format={"type": "json_object"},
+            no_thinking=True,
+        )
+        d = json.loads(raw)
+        need = d.get("need")
+        if not isinstance(need, bool):
+            return None
+        conf = float(d.get("confidence", 0.0) or 0.0)
+        if conf < cfg.clarify.confidence_threshold:
+            return False
+        return need
+    except Exception as e:
+        log.info("Clarify fast-judge unavailable, fallback to full judge: %s", e)
+        return None
+
+
 async def judge_need_clarification(
     query: str,
     qu_result: Any,
     retrieval: Any | None,
     history: list,
-    ai_config: dict | None,
     phase: str = "qa",
     total_count: int = 0,
     phase_count: int = 0,
@@ -810,12 +891,19 @@ async def judge_need_clarification(
         log.info("Clarify judge skipped: %s (query=%r, phase=%s)", skip, query[:30], phase)
         return None
 
+    # 两步走 · 第一步：小模型快速判定（性能优化）。need=false 直接短路，
+    # 省掉大模型完整判定（实测 ~13s）；fast=None（小模型不可用/失败）回退大模型。
+    fast = await _judge_need_fast(query, phase, supplement)
+    if fast is False:
+        log.info("Clarify fast-judge: no clarify needed (small model, query=%r)", query[:30])
+        return None
+
     # 只对"晚·检索后"主路径做 LLM 判定：把检索到的内容摘要喂给判定器，
     # 判断是否答案依赖未指定的维度/参数/范围。
     context_brief = _retrieval_brief(retrieval)
 
     system = (
-        "你是 OmniHub Ask 的澄清判定器。用户基于自己的私人收藏库提问，"
+        "你是 用户收藏内容知识库智能助手 的澄清判定器。用户基于自己的私人收藏库提问，"
         "系统已检索到若干候选内容。你需要判断：是否因为查询存在歧义、"
         "缺少关键实体、或答案依赖用户未指定的维度/参数/范围，导致无法给出准确答案。\n"
         "若确实需要向用户追问一次，则输出 need=true 并给出澄清问题与选项；否则 need=false。\n"
@@ -853,10 +941,6 @@ async def judge_need_clarification(
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            ai_config=ai_config,
-            # 复用 complexity_classifier 同规格：优先用用户自己的模型，
-            # 避免把 judge_model（默认 glm-4-flash）发给用户的 DeepSeek baseUrl 导致 400。
-            model=(ai_config or {}).get("modelName") or cfg.judge_model,
             temperature=0.2,
             max_tokens=cfg.judge_max_tokens,
             response_format={"type": "json_object"},
@@ -914,7 +998,6 @@ async def judge_dag_clarification(
     query: str,
     phase: str,
     history: list,
-    ai_config: dict | None,
     total_count: int = 0,
     phase_count: int = 0,
     max_total_per_stream: int = 5,
@@ -968,12 +1051,23 @@ async def judge_dag_clarification(
 
     forced = forced_signals is not None
 
+    # 两步走 · 第一步：小模型快速判定（性能优化）。非强制模式先让 4B 小模型
+    # 判 need（约 1-2s），need=false 直接短路，省掉大模型完整判定（实测 ~13s）；
+    # fast=None（小模型不可用/失败）回退大模型，行为与旧版一致。
+    # forced 模式规则已确定必须澄清（replan 多轮仍 poor/conflicts），跳过预判。
+    if not forced:
+        fast = await _judge_need_fast(query, phase, supplement)
+        if fast is False:
+            log.info("DAG clarify fast-judge: no clarify needed (small model, query=%r, phase=%s)",
+                     query[:30], phase)
+            return None
+
     if forced:
         # v3 强制澄清：规则已判定必须澄清（replan 多轮仍 poor/conflicts），
         # LLM 不判断 need（仅 resume 且补充已解决问题时允许否决），只负责措辞
         problem_brief = _build_forced_problem_brief(forced_signals)
         system = (
-            "你是 OmniHub Ask 复杂任务的澄清判定器。用户基于自己的私人收藏库提出一个较复杂的问题，"
+            "你是 用户收藏内容知识库智能助手 复杂任务的澄清判定器。用户基于自己的私人收藏库提出一个较复杂的问题，"
             "系统正在用 Plan-Solve-Reflect-Synthesize 流程处理。\n"
             "【强制澄清模式】系统已自动重规划多轮，仍存在下方列出的结构化问题，无法自行修复，"
             "已决定向用户澄清。你的任务是把这些问题转成一个清晰、自然的澄清问题与互斥选项，"
@@ -1030,7 +1124,7 @@ async def judge_dag_clarification(
             "synthesize": "你正处于最终合成（Synthesize）阶段：若最终答案依赖用户未指定的维度/参数/范围，需向用户确认一次。",
         }.get(phase, "复杂任务拆解执行中。")
         system = (
-            "你是 OmniHub Ask 复杂任务的澄清判定器。用户基于自己的私人收藏库提出一个较复杂的问题，"
+            "你是 用户收藏内容知识库智能助手 复杂任务的澄清判定器。用户基于自己的私人收藏库提出一个较复杂的问题，"
             "系统正在用 Plan-Solve-Reflect-Synthesize 流程处理。\n"
             f"{phase_hint}\n"
             "判断是否需要向用户追问一次以获得准确答案。若需要，输出 need=true 并给出澄清问题与选项；"
@@ -1071,10 +1165,6 @@ async def judge_dag_clarification(
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
             ],
-            ai_config=ai_config,
-            # 复用 complexity_classifier 同规格：优先用用户自己的模型，
-            # 避免把 judge_model（默认 glm-4-flash）发给用户的 DeepSeek baseUrl 导致 400。
-            model=(ai_config or {}).get("modelName") or cfg.judge_model,
             temperature=0.2,
             max_tokens=cfg.judge_max_tokens,
             response_format={"type": "json_object"},

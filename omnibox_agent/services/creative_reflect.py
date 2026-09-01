@@ -45,6 +45,7 @@ Dynamic rounds + convergence stop (§9.6):
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -68,6 +69,8 @@ async def reflect(
     ctx: Any,
     round_num: int,
     max_rounds: int,
+    *,
+    reasoning_cb=None,
 ) -> ReflectResult:
     """Execute four-dimensional evaluation on all sub-task results.
 
@@ -93,11 +96,17 @@ async def reflect(
     # ① Coverage (rule-based, zero LLM)
     coverage = _assess_all_coverage(plan_tasks, results)
 
-    # ② Compliance (batch LLM)
-    compliance = await _batch_check_compliance(section_results, plan_tasks, ctx)
+    # ②③④ 三次批量 LLM 检查并行（输入相互独立：都只吃 section_results +
+    # plan_tasks，不读彼此输出；各函数内部 fail-open，异常不会冒泡取消兄弟
+    # 任务）。耗时 max(3) 替代 sum(3)，每轮 reflect 省约 2 次 LLM 往返。
+    #   ② Compliance / ③ Quality / ④ Consistency (outputs conflict pairs)
+    compliance, quality_llm, conflicts = await asyncio.gather(
+        _batch_check_compliance(section_results, plan_tasks, ctx),
+        _batch_check_quality(section_results, ctx),
+        _check_consistency(section_results, plan_tasks, ctx),
+    )
 
     # ③ Quality (batch LLM ∪ hallucination rules)
-    quality_llm = await _batch_check_quality(section_results, ctx)
     hallucinations = _detect_all_hallucinations(section_results, results)
     quality = _merge_quality(quality_llm, hallucinations)
 
@@ -114,9 +123,6 @@ async def reflect(
         if r.section_text and _is_empty_apology(r.section_text):
             quality[tid] = "poor"
             log.info("Reflect: task %s empty-apology text → quality=poor", tid)
-
-    # ④ Consistency (LLM, outputs conflict pairs)
-    conflicts = await _check_consistency(section_results, plan_tasks, ctx)
 
     # Build Re-Plan actions (async — may call LLM for strategy classification)
     replan_actions = await _build_replan_actions(
@@ -167,6 +173,10 @@ def _assess_all_coverage(
     """Assess coverage for all tasks based on source count and coverage_status."""
     coverage = {}
     for t in plan_tasks:
+        if t.type == "retrieval_variant":
+            # variant 只进背景池、不生成章节、无 SubResult——不应参与覆盖率评估/
+            # 重规划（此前被误判 empty，白花策略分类 LLM 并产出死 replan action）。
+            continue
         r = results.get(t.id)
         if r is None:
             coverage[t.id] = "empty"
@@ -174,7 +184,7 @@ def _assess_all_coverage(
             coverage[t.id] = "empty"
         elif r.coverage_status == "empty":
             coverage[t.id] = "empty"
-        elif len(r.sources) < 2:
+        elif len(r.sources) == 0:
             coverage[t.id] = "sparse"
         else:
             coverage[t.id] = "sufficient"
@@ -214,8 +224,7 @@ async def _batch_check_compliance(
         raw = await generate(
             [{"role": "system", "content": "只输出JSON数组。"},
              {"role": "user", "content": prompt}],
-            ai_config=ctx.input.get("ai_config"),
-            temperature=0.0, max_tokens=2048, timeout=None,
+            temperature=0.0, max_tokens=2048,
             no_thinking=True,  # 结构化 JSON 输出，关闭思考（同 planner，防 v4-flash 思考占满 max_tokens 导致 content 空）
         )
         verdicts = _parse_indexed_json(raw, len(task_ids), "compliant")
@@ -255,8 +264,7 @@ async def _batch_check_quality(
         raw = await generate(
             [{"role": "system", "content": "只输出JSON数组。"},
              {"role": "user", "content": prompt}],
-            ai_config=ctx.input.get("ai_config"),
-            temperature=0.0, max_tokens=2048, timeout=None,
+            temperature=0.0, max_tokens=2048,
             no_thinking=True,  # 结构化 JSON 输出，关闭思考（同 planner，防 v4-flash 思考占满 max_tokens 导致 content 空）
         )
         verdicts = _parse_indexed_json(raw, len(task_ids), "good")
@@ -403,8 +411,7 @@ async def _check_consistency(
         raw = await generate(
             [{"role": "system", "content": "只输出JSON数组。"},
              {"role": "user", "content": prompt}],
-            ai_config=ctx.input.get("ai_config"),
-            temperature=0.0, max_tokens=2048, timeout=None,
+            temperature=0.0, max_tokens=2048,
             no_thinking=True,  # 结构化 JSON 输出，关闭思考（同 planner，防 v4-flash 思考占满 max_tokens 导致 content 空）
         )
         return _parse_conflicts(raw)
@@ -475,27 +482,39 @@ async def _build_replan_actions(
     for c in conflicts:
         conflicted_tasks.update(c.sections)
 
-    # Collect empty tasks for LLM strategy classification
+    # Collect empty/sparse tasks for LLM strategy classification
     empty_task_ids: list[str] = []
+    sparse_task_ids: list[str] = []
 
     for tid, cov in coverage.items():
         if tid in conflicted_tasks:
             continue  # Conflict → Synthesize handles
 
         if cov == "empty":
-            # Empty tasks are classified by LLM into Strategy 1/2/3
-            if tid not in replanned_set:
-                empty_task_ids.append(tid)
-            # If already replanned, leave as empty (truly not fixable)
+            r = results.get(tid)
+            if r is None:
+                # 任务未运行（不应发生），接受为空
+                continue
+            if r.degraded_reason == "missing_dependency":
+                # 依赖缺失 ≠ 检索为空：重跑不会补出上游 produces 键（根因修复已剥除
+                # section 的 requires，使此路径基本不触发，此处仅作防御）。不分类、
+                # 不 replan，直接作为 missing 交 synthesize 标注，避免串行波次重跑。
+                continue
+            if r.degraded_reason:
+                # execution_error / generation_timeout：瞬时/生成类错误，可能可恢复，
+                # 仍允许策略分类重试（它们不是"召回不到数据"，重试可能成功）。
+                if tid not in replanned_set:
+                    empty_task_ids.append(tid)
+                continue
+            # 检索召回不到任务数据（coverage_status="empty"、非 degraded，0 条相关
+            # 命中）：用户决策不再重试——素材缺失是数据问题，策略分类/改写 query
+            # 重跑不会改变结果，只会浪费 25-65s。直接接受为空，交 synthesize 标记
+            # missing（synthesize 的 missing 判定已覆盖 coverage_status="empty"）。
             continue
 
         if cov == "sparse":
-            actions[tid] = SubTaskOverride(
-                mode="re_retrieve",
-                # 内部重检索指令：不得泄漏为"关键词"等检索机制表述
-                feedback="检索结果不足，请从不同角度重述查询以扩大召回范围（内部指令，不要向用户提及检索过程）",
-                strategy=1,
-            )
+            # 收集后统一由 LLM 改写查询（真正换 query 重检索，而非复用原 query 白跑）
+            sparse_task_ids.append(tid)
             continue
 
         # Check compliance
@@ -511,24 +530,19 @@ async def _build_replan_actions(
         if quality.get(tid) == "poor":
             hall = hallucinations.get(tid)
             result = results.get(tid)
-            # Empty-apology: sub-agent wrote "收藏里没有相关内容" — the task
-            # query was narrowed to a sub-type the collection doesn't have.
-            # Regenerating with the same narrow query won't help — replan with
-            # the original broad query instead (Strategy 1: broaden query).
+            # Empty-apology: sub-agent wrote "收藏里没有相关内容" — 诚实且正确：
+            # 数据核查确认用户收藏里确实缺该维度内容（如"老字号"0 条、分区信息仅
+            # ~11 条）。用宽泛原始 query 重跑只会丢失维度、重复 overview 章节、白花
+            # 一轮 68s 重生成（历史多轮实测重跑后仍 empty-apology，从未救回内容）。
+            # 故不再重跑，保留诚实表述交 synthesize 以「这部分暂无相关内容」收尾。
             if result and result.section_text and _is_empty_apology(result.section_text):
-                actions[tid] = SubTaskOverride(
-                    mode="replan",
-                    query=original_query,  # 宽泛的原始查询，替代窄化子类型词
-                    feedback=(
-                        "上一版输出为'收藏中无相关内容'，说明查询词被窄化成了收藏中"
-                        "不存在的子类型。请用宽泛的原始查询重新检索（内部指令，"
-                        "不要向用户提及检索过程）"
-                    ),
-                    strategy=1,
-                )
-                replanned_set.add(tid)
-                log.info("Reflect: task %s empty-apology → replan with original query",
-                         tid)
+                continue
+            # 一次性重生成护栏（性能优化）：非 empty-apology 的 poor 任务只重生成
+            # 一次。若重生成后仍 poor（收藏素材受限，如"老字号"0 条，重跑不会变好），
+            # 不再二次重跑（每轮白花 25-65s，实测 3 轮循环全靠 convergence 兜底停）。
+            # 可修复的任务重生成一次后 quality 转 good，guard 只在仍 poor 时拦截，
+            # 不误伤正常修复路径。
+            if tid in replanned_set:
                 continue
             feedback = "内容质量不足，请补充具体信息"
             if hall and hall.has_hallucination:
@@ -542,6 +556,7 @@ async def _build_replan_actions(
                 feedback=feedback,
                 strategy=1,
             )
+            replanned_set.add(tid)
 
     # LLM-based strategy classification for empty tasks
     if empty_task_ids and original_query:
@@ -661,6 +676,27 @@ async def _build_replan_actions(
                 )
                 replanned_set.add(tid)
 
+    # sparse 任务：LLM 改写查询后 re_retrieve（真正换 query，避免复用原 query 白跑）
+    if sparse_task_ids:
+        task_map = {t.id: t for t in plan_tasks} if plan_tasks else {}
+        classifications = {}
+        if original_query:
+            classifications = await _classify_replan_strategy(
+                sparse_task_ids, task_map, results, original_query, ctx, mode="sparse",
+            )
+        for tid in sparse_task_ids:
+            if tid in actions:
+                continue  # 已有其他 override（如 cascade），不覆盖
+            cls = classifications.get(tid) or {}
+            fallback_q = task_map.get(tid).query if task_map.get(tid) else ""
+            new_query = (cls.get("new_query") or "").strip() or fallback_q
+            actions[tid] = SubTaskOverride(
+                mode="re_retrieve",
+                query=new_query,
+                feedback="检索结果不足，已按改写后的查询重检索（内部指令，不要向用户提及检索过程）",
+                strategy=1,
+            )
+
     return actions
 
 
@@ -672,10 +708,11 @@ async def _classify_replan_strategy(
     results: dict[str, SubResult],
     original_query: str,
     ctx: Any,
+    mode: str = "empty",   # "empty"（无检索结果）| "sparse"（命中不足）
 ) -> dict[str, dict]:
-    """LLM-based strategy classification for empty sub-tasks.
+    """LLM-based strategy classification for empty/sparse sub-tasks.
 
-    For each empty task, the LLM analyzes why it returned empty and selects
+    For each empty/sparse task, the LLM analyzes why it failed and selects
     one of three replan strategies:
       1 (仅改执行策略): Query too narrow, but task goal is correct.
       2 (改任务目标): Task goal itself is wrong (e.g. narrowed to sub-type).
@@ -705,7 +742,10 @@ async def _classify_replan_strategy(
         )
         if degraded:
             line += f"\n    降级原因: {degraded}"
-        line += "\n    状态: empty (无检索结果)"
+        line += (
+            "\n    状态: sparse (检索命中不足)" if mode == "sparse"
+            else "\n    状态: empty (无检索结果)"
+        )
         lines.append(line)
 
     # Brief plan structure for context — include full DAG contract so the
@@ -719,9 +759,10 @@ async def _classify_replan_strategy(
     prompt = (
         f"用户原始查询: {original_query}\n\n"
         f"当前计划结构: {plan_summary}\n\n"
-        f"以下子任务检索结果为空:\n"
+        + (f"以下子任务检索结果不足（命中过少）:\n" if mode == "sparse"
+           else f"以下子任务检索结果为空:\n")
         + "\n".join(lines) + "\n\n"
-        "请分析每个空任务的原因，并选择修复策略:\n"
+        "请分析每个任务的原因，并选择修复策略:\n"
         "策略1（仅改执行策略）: 任务目标正确但查询方向过窄或检索源不对。"
         "→ 提供更宽泛的查询词，输出契约不变，下游任务不用动。\n"
         "策略2（改任务目标）: 任务目标本身有误（如窄化为主题子类型而非维度）。"
@@ -741,8 +782,7 @@ async def _classify_replan_strategy(
         raw = await generate(
             [{"role": "system", "content": "你是一个任务修复策略分析器。只输出JSON数组。"},
              {"role": "user", "content": prompt}],
-            ai_config=ctx.input.get("ai_config"),
-            temperature=0.0, max_tokens=2048, timeout=None,
+            temperature=0.0, max_tokens=2048,
             no_thinking=True,  # 结构化 JSON 输出，关闭思考（同 planner，防 v4-flash 思考占满 max_tokens 导致 content 空）
         )
         return _parse_strategy_results(raw, empty_task_ids, original_query)

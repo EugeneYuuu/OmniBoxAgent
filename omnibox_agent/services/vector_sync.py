@@ -15,7 +15,6 @@ from omnibox_agent.services.chroma_store import (
     get_fingerprints,
     get_collection,
 )
-from omnibox_agent.services.embedding_service import compute_content_fingerprint
 from omnibox_agent.services.retrieval_store import (
     get_all_content_for_user,
     get_account_ids,
@@ -33,30 +32,17 @@ def get_sync_status(user_id: str) -> dict:
     content_ids = [c["id"] for c in all_content]
     chroma_fps = get_fingerprints(content_ids)
 
-    synced = 0
-    stale = 0
-    for c in all_content:
-        cid = c["id"]
-        mysql_fp = compute_content_fingerprint(
-            title=c.get("title"),
-            summary=c.get("summary"),
-            content_text=None,
-            tags=None,
-            collected_at=str(c.get("collected_at")) if c.get("collected_at") else None,
-            updated_at=str(c.get("updated_at")) if c.get("updated_at") else None,
-            ai_tag=c.get("ai_tag"),
-        )
-        chroma_fp = chroma_fps.get(cid, "")
-        if chroma_fp == mysql_fp:
-            synced += 1
-        elif chroma_fp:
-            stale += 1
+    # v4.1：ChromaDB 侧指纹是 compute_index_fingerprint（sha256 截 16 位，输入含
+    # index_version/salt），与 MySQL 侧 compute_content_fingerprint（64 位、输入集合
+    # 不同）不是同一套算法，直接比对必然不相等。这里以「ChromaDB 能否按 content_id
+    # 查到 main 向量」判定同步覆盖：查得到即已同步，查不到即缺失。
+    synced = sum(1 for c in all_content if chroma_fps.get(c["id"]))
 
     return {
         "total": total,
         "synced": synced,
         "missing": total - synced,
-        "stale": stale,
+        "stale": 0,
     }
 
 
@@ -73,6 +59,20 @@ def delete_vectors_for_content_ids(content_ids: list[int]) -> None:
         ids.append(f"{cid}#main")
         ids.append(f"{cid}#media")
     delete_vectors(ids)
+    _bump_vector_version()
+
+
+def _bump_vector_version(user_id: str = "") -> None:
+    """向量删除提交成功后递增向量版本（P2 §19：完整检索缓存失效）。
+
+    带属主递增只失效该用户缓存（防雪崩）；无属主（按 content_id 删除
+    拿不到属主）走全局失效。
+    """
+    try:
+        from omnibox_agent.services.retrieval_cache import bump_vector_version
+        bump_vector_version(user_id or None)
+    except Exception:  # noqa: BLE001 —— best-effort，不阻断删除
+        pass
 
 
 def _cleanup_deleted_for_user(user_id: str, existing_content_ids: list[int]) -> None:
@@ -112,6 +112,7 @@ def _cleanup_deleted_for_user(user_id: str, existing_content_ids: list[int]) -> 
         if to_delete:
             coll.delete(ids=to_delete)
             log.info("Cleaned up %d deleted vectors for user %s", len(to_delete), user_id)
+            _bump_vector_version(user_id)
 
     except Exception as e:
         log.warning("Per-user vector cleanup failed for user %s: %s", user_id, e)

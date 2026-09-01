@@ -1,36 +1,30 @@
-"""Backward-compat shim — 所有函数已迁移到 llm_langchain.py。
+"""Backward-compat shim（模型层统一入口的旧 import 路径）。
 
-新代码请直接 import llm_langchain；本模块仅保留旧 import 路径不断裂。
-disable_thinking 迁到 core.llm_compat，此处 re-export。
+模型层在 llm_langchain.py（传输为 llm_transport.py）；业务函数已迁至
+职责层（如 summarize_if_long → services/ingestion.py）。此处统一
+re-export，旧 import 路径不断裂。
 """
 
 from __future__ import annotations
 
-from omnibox_agent.core.llm_compat import disable_thinking, resolve_auth_token
 from omnibox_agent.services.llm_langchain import (
     LLMReply,
+    ToolRejectError,
     _call_llm,
-    _parse_relevance,
-    _parse_verdicts,
-    batch_judge_sentences,
     call_with_tools,
     generate,
-    generate_with_config,
-    judge_batch,
     stream_chat,
-    summarize_if_long,
+    stream_chat_with_tools,
 )
+from omnibox_agent.services.ingestion import summarize_if_long
 
 __all__ = [
     "LLMReply",
+    "ToolRejectError",
     "_call_llm",
-    "disable_thinking",
-    "resolve_auth_token",
     "generate",
-    "generate_with_config",
     "stream_chat",
+    "stream_chat_with_tools",
     "call_with_tools",
-    "judge_batch",
-    "batch_judge_sentences",
     "summarize_if_long",
 ]

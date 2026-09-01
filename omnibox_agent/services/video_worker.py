@@ -24,7 +24,6 @@ from typing import Any
 from omnibox_agent.core.config import get_config
 from omnibox_agent.services.mcp_wrapper import mcp_limited_call
 from omnibox_agent.services.llm_service import summarize_if_long
-from omnibox_agent.services.ai_config_store import get_user_ai_config
 from omnibox_agent.services.ingestion import reindex_note
 from omnibox_agent.services.video_task_store import get_video_task_store
 from omnibox_agent.models.note import NoteRecord
@@ -201,23 +200,8 @@ class VideoEnrichmentWorker:
             status, notes_text = self._parse_task_result(result)
 
             if status == "done" and notes_text:
-                # Resolve the note owner's key so the summary runs under
-                # the user's own model (only embedding uses Zhipu).
-                owner_cfg: dict | None = None
-                try:
-                    if self._note_loader:
-                        note = self._note_loader(task.note_id)
-                        if note and note.user_id:
-                            owner_cfg = get_user_ai_config(note.user_id)
-                except Exception as e:
-                    log.warning(
-                        "video_worker: failed to resolve owner ai_config for %s: %s",
-                        task.note_id, e,
-                    )
-                # Summarize OUTSIDE the lock (expensive LLM call)
-                summary = await summarize_if_long(
-                    notes_text, task.note_title, ai_config=owner_cfg
-                )
+                # Summarize OUTSIDE the lock (expensive LLM call; unified platform LLM)
+                summary = await summarize_if_long(notes_text, task.note_title)
 
                 # Critical section: load → mark → collect → store
                 await reindex_note(

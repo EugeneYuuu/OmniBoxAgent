@@ -10,6 +10,10 @@ from typing import Any
 
 _MODULE_MAP: dict[str, str] = {
     "ComplexityRouter": "omnibox_agent.agent.orchestration.router",
+    "IntentRoute": "omnibox_agent.agent.orchestration.router",
+    "UnifiedIntentResult": "omnibox_agent.agent.orchestration.intent_recognizer",
+    "recognize_intent": "omnibox_agent.agent.orchestration.intent_recognizer",
+    "generate_greeting": "omnibox_agent.agent.orchestration.intent_recognizer",
 }
 
 

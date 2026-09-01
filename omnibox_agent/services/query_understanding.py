@@ -9,7 +9,6 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 
-from omnibox_agent.core.config import get_config
 from omnibox_agent.models.query import (
     Intent,
     QueryUnderstandingResult,
@@ -60,7 +59,6 @@ RECENCY_KEYWORDS = {"最近", "最新", "近期", "新收藏", "刚收藏", "近
 async def parse_query(
     query: str,
     history: list[dict] | None = None,
-    ai_config: dict | None = None,
 ) -> QueryUnderstandingResult:
     """Parse user query with optional 12h conversation context.
 
@@ -79,7 +77,7 @@ async def parse_query(
 
     # Try LLM-based parsing
     try:
-        result = await _llm_parse(query, recent_history, ai_config)
+        result = await _llm_parse(query, recent_history)
         if result:
             # 时间窗兜底（确定性优先）：查询含显式时间表达（今天/昨天/最近N天/
             # 本周/本月等）时，一律以规则按当前时刻精确换算的窗口为准，覆盖 LLM
@@ -146,19 +144,11 @@ def _filter_recent_history(history: list[dict]) -> list[dict]:
 async def _llm_parse(
     query: str,
     history: list[dict],
-    ai_config: dict | None = None,
 ) -> QueryUnderstandingResult | None:
     """Use fast LLM model to parse query with context.
 
-    Per the user directive, QU must run under the user's own api-key (never the
-    system key). Without a user key we skip LLM parsing and fall back to rules.
+    Runs under the platform unified LLM configuration.
     """
-    cfg = get_config().qu
-    api_key = (ai_config or {}).get("apiKey")
-    if not api_key:
-        log.warning("QU: no user API key, skipping LLM parse (rule fallback)")
-        return None
-
     # 注入当前日期（CST）：统一从 system_context 取，避免散落拼接（P0 收口）。
     # 否则 LLM 不知道"今天/昨天/最近N天"是几号，无法换算成 timeRange 绝对日期。
     from omnibox_agent.services.system_context import time_qu_hint
@@ -209,7 +199,7 @@ timeRange只在用户明确给出时间范围时才填写（如"最近一周"/"�
     )
 
     messages = _build_qu_messages(system_prompt, query, history)
-    return await _call_qu_api(messages, cfg, ai_config)
+    return await _call_qu_api(messages)
 
 
 def _build_qu_messages(
@@ -243,22 +233,8 @@ def _build_qu_messages(
 
 async def _call_qu_api(
     messages: list[dict],
-    cfg,
-    ai_config: dict | None = None,
 ) -> QueryUnderstandingResult | None:
-    """Call QU LLM (LangChain ChatOpenAI) with per-user config.
-
-    Uses ONLY the user's own api-key (never the system key). Missing key should
-    not reach here — callers skip LLM parsing when there is no user key.
-    """
-    cfg_ai = ai_config or {}
-    base_url = cfg_ai.get("baseUrl") or cfg.base_url
-    model = cfg_ai.get("modelName") or cfg.model
-    api_key = cfg_ai.get("apiKey")
-    if not api_key:
-        log.warning("QU: no user API key, skipping LLM parse")
-        return None
-
+    """Call QU LLM with platform unified config."""
     from omnibox_agent.services.llm_langchain import _call_llm
 
     try:
@@ -268,10 +244,6 @@ async def _call_qu_api(
         # 依赖 system prompt 约束 + _parse_qu_response 兜底抽取 JSON。
         content = await _call_llm(
             messages,
-            model=model,
-            base_url=base_url,
-            api_key=api_key,
-            ai_config=None,
             temperature=0.1,
             max_tokens=4096,
             no_thinking=True,

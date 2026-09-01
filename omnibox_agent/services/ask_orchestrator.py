@@ -17,12 +17,19 @@ Non-streaming answer generation (handle_ask) was removed: 生产路径全流式�
 import json
 import logging
 import math
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
 from omnibox_agent.core.config import get_config
 from omnibox_agent.models.query import Intent, QueryUnderstandingResult
 from omnibox_agent.services.vector_search import vector_search
+# 二期 3.2：system prompt 渲染已收敛 services/context_builder.py（ContextBuilder）。
+from omnibox_agent.services.context_builder import (  # noqa: F401
+    _parse_tags,
+    build_system_prompt as _build_system_prompt,
+)
+
 from omnibox_agent.services.retrieval_store import (
     count_with_filters,
     get_content_by_ids,
@@ -61,22 +68,58 @@ def _has_meaningful_topic(qu_result: Any) -> bool:
 
 from omnibox_agent.agent.context import RetrievalOutput
 
-def retrieve_pipeline(
+
+def _enrich_fused_items(fused: list[dict], content_map: dict[int, dict]) -> None:
+    """就地富化 fused item：补 summary/content，并在 Chroma document 缺失时兜底。
+
+    - summary/content：来自 MySQL detail（str/int 双key 回退，BadCase#4 根因一）。
+    - document 兜底：正文(document/media_text/main_text)的唯一来源是 Chroma 向量库，
+      MySQL content_items 无这些列。当某 fused item 缺 document（索引未写 document /
+      media 向量未命中）时，用 MySQL summary 充作 document，保证下游（DAG sub_agent
+      读 document、QA 渲染）的正文字段恒非空——避免 document 空且 media 命中时
+      _build_section_prompt 的 `"".join(parts) or summary` 短路丢摘要正文。
+    """
+    for item in fused:
+        cid = item.get("content_id")
+        detail = content_map.get(cid)
+        # str 数字 → int 回退（Chroma metadata 的 content_id 为 str，MySQL id 为 int）
+        if detail is None and isinstance(cid, str) and cid.isdigit():
+            detail = content_map.get(int(cid))
+        if not detail:
+            continue
+        summary = detail.get("summary", "") or ""
+        item.setdefault("summary", summary)
+        item.setdefault("content", summary)
+        if not (item.get("document") or "").strip() and summary:
+            item["document"] = summary
+
+
+@dataclass
+class CandidatePool:
+    """候选层输出（三阶段方案 §4）：排序后的候选池 + 召回元信息。
+
+    不加载详情、不精排、不 fit_budget——收口职责归收口层（finalize_retrieval）。
+    items 携带 score（向量相似度）/ rrf_score / document / is_comment_match；
+    `_pool_ranks` 记录池内名次（跨轮统一重算 RRF 用，§5.3）。
+    """
+
+    items: list[dict] = field(default_factory=list)
+    recall_meta: dict = field(default_factory=dict)
+
+
+def retrieve_candidates(
     qu_result: QueryUnderstandingResult,
     account_ids: list[str],
     request_input: dict,
-    ai_config: dict | None = None,
     cfg: Any = None,
-) -> RetrievalOutput:
-    """Vector-first retrieval pipeline (the canonical flow).
+    *,
+    candidate_n_override: int | None = None,
+) -> CandidatePool:
+    """候选召回层（§4）：粗召回 + 评论补充 + RRF + LT 软加权 + 按查询类型排序。
 
-    Called by RetrieveStep, qa_complex and creative_solver.
-
-    v4.1 flow fix: retrieval is driven by vector search (embedding) only.
-    FULLTEXT / LIKE / recent channels are removed from the flow — they produced
-    keyword-gated statistics that contradicted the vector recall. total_count /
-    platform_dist are now derived from the fused result set, so the generator
-    always sees numbers consistent with the items it is given.
+    返回未收口候选池（无详情、无精排、无预算截断），经 run_blocking 调用。
+    candidate_n_override：补检轮（P0 循环）的粗召回预算覆盖，设置后评论通道
+    预算随之缩小（补检为小池检索，无需拉满 comment_candidate_n）。
     """
     if cfg is None:
         cfg = get_config().retrieval
@@ -167,6 +210,14 @@ def retrieve_pipeline(
     else:
         eff_top_n = cfg.refine_top_n
 
+    # 补检轮粗召回预算覆盖（P0 循环）：优先于上方一切抬升；评论通道预算
+    # 随之缩小（补检是小池检索，无需拉满 comment_candidate_n=200）。
+    if candidate_n_override:
+        candidate_n = int(candidate_n_override)
+        comment_budget = max(candidate_n * 4, 20)
+    else:
+        comment_budget = cfg.comment_candidate_n
+
     user_id = request_input.get("user_id", "")
 
     # Vector search: main + media primary, comments supplementary — same
@@ -180,29 +231,42 @@ def retrieve_pipeline(
     comment_results: list[dict] = []
     try:
         comment_weight = cfg.rrf_comment_weight
-        vector_results = vector_search(
-            query=search_query,
-            user_id=user_id,
-            n_results=candidate_n,
-            time_start=time_start,
-            time_end=time_end,
-            platform=platform,
-            favorite_only=favorite_only,
-            vec_types=["main", "media"],
-            max_pool=False,  # main+media 不去重，各自进 RRF 后分数累加
-        )
-        if comment_weight > 0:
-            comment_results = vector_search(
+        # 查询向量只算一次，两通道复用（主 + 评论同 search_query，
+        # 旧路径各自内部 embed_text → 同一文本调两次 embedding API）。
+        # timeout=15：热路径快速失败（挂死时 15s 降级返回空召回，
+        # 而非默认 30s 拖满才降级）；正常往返远小于此，不触发兜底。
+        from omnibox_agent.services.embedding_service import embed_text
+        shared_emb = embed_text(search_query, timeout=15.0)
+        if shared_emb:
+            vector_results = vector_search(
                 query=search_query,
                 user_id=user_id,
-                n_results=cfg.comment_candidate_n,
+                n_results=candidate_n,
                 time_start=time_start,
                 time_end=time_end,
                 platform=platform,
                 favorite_only=favorite_only,
-                vec_types=["comments"],
-                max_pool=True,
+                vec_types=["main", "media"],
+                max_pool=False,  # main+media 不去重，各自进 RRF 后分数累加
+                query_emb=shared_emb,
             )
+            if comment_weight > 0:
+                comment_results = vector_search(
+                    query=search_query,
+                    user_id=user_id,
+                    n_results=comment_budget,
+                    time_start=time_start,
+                    time_end=time_end,
+                    platform=platform,
+                    favorite_only=favorite_only,
+                    vec_types=["comments"],
+                    max_pool=True,
+                    query_emb=shared_emb,
+                )
+        else:
+            # embedding 失败已试过一次（15s 快速失败），不再让两通道各自
+            # 内部重试挂死——直接空召回走降级（与旧语义一致：失败返回 []）
+            log.warning("Query embedding failed (timeout=15s), skip both retrieval channels")
         log.debug("Vector search: %d primary (main+media), %d comment-supplement (independent top-k)",
                   len(vector_results), len(comment_results))
     except Exception as e:
@@ -258,13 +322,80 @@ def retrieve_pipeline(
     else:
         fused.sort(key=lambda x: x["rrf_score"], reverse=True)
 
+    # ── 候选层收尾：记录池内名次（§5.3 跨轮统一重算 RRF 用），统计首次检索
+    #    total_count（§5.3：跨轮合并后保留该值，禁止累加），返回未收口候选池 ──
+    for _idx, _it in enumerate(fused):
+        _it.setdefault("_pool_ranks", []).append(_idx)
+
+    total_count = len(fused)
+    if qu_result.intent == Intent.COUNT:
+        # Pure count queries report the user's library size with filters but
+        # WITHOUT keywords — a plain filtered COUNT, no FULLTEXT/LIKE — so
+        # "how many" stays accurate instead of keyword-gated at 0.
+        total_count = count_with_filters(
+            account_ids=account_ids,
+            time_start=time_start,
+            time_end=time_end,
+            platform=platform,
+            favorite_only=favorite_only,
+        )
+
+    return CandidatePool(items=fused, recall_meta={
+        "search_query": search_query,
+        "eff_top_n": eff_top_n,
+        "time_listing": time_listing,
+        "total_count": total_count,
+        "limit_count": limit_count,
+    })
+
+
+def retrieve_pipeline(
+    qu_result: QueryUnderstandingResult,
+    account_ids: list[str],
+    request_input: dict,
+    cfg: Any = None,
+) -> RetrievalOutput:
+    """Vector-first retrieval pipeline (the canonical flow).
+
+    Called by creative_solver（legacy 入口，行为逐字节保留）；
+    QA 主路径 P0 起改走「候选层 → 检索循环 → 收口层」（§4/§6），
+    多维度初始候选 P1 起走 retrieve_many（§15）。
+
+    v4.1 flow fix: retrieval is driven by vector search (embedding) only.
+    FULLTEXT / LIKE / recent channels are removed from the flow — they produced
+    keyword-gated statistics that contradicted the vector recall. total_count /
+    platform_dist are now derived from the fused result set, so the generator
+    always sees numbers consistent with the items it is given.
+    """
+    if cfg is None:
+        cfg = get_config().retrieval
+
+    # Defensive: query understanding may be missing (e.g. ParseStep failed
+    # non-critically and never wrote the artifact). Never let a None crash
+    # retrieval -- fall back to an empty understanding built from the query.
+    if qu_result is None:
+        log.warning("retrieve_pipeline: qu_result is None, using empty understanding")
+        qu_result = QueryUnderstandingResult(
+            resolved_query=request_input.get("query", "") or "",
+        )
+
+    pool = retrieve_candidates(qu_result, account_ids, request_input, cfg)
+    fused = pool.items
+    search_query = pool.recall_meta["search_query"]
+    eff_top_n = pool.recall_meta["eff_top_n"]
+    time_listing = pool.recall_meta["time_listing"]
+    total_count = pool.recall_meta["total_count"]
+    limit_count = pool.recall_meta["limit_count"]
+    want_classify = getattr(qu_result, "want_classify", False)
+
+    if not time_listing:
         # ── 精召回（rerank）：RRF 融合 + LT 软加权 + 排序之后、eff_top_n 截取之前 ──
         # 门控（RAG_TWO_STAGE_RETRIEVAL_DESIGN.md §2）——精排覆盖所有语义检索，
         # 无论是否显式指定条数；「没指定条数」同样精排、只是下游 eff_top_n=None
         # 不截断（全量返回）。仅排除：
         #   1. COUNT / EXIST_CHECK（计数/存在检查，结果只取 total_count，精排无意义）
         #   2. want_classify（分类需全量分组，精排会卷乱分组）
-        # 时间列举（time_listing）由外层 if/else 排除（走时间排序分支，不进精排）。
+        # 时间列举（time_listing）由外层 if 排除（走时间排序分支，不进精排）。
         # 为何不依赖 intent==SEARCH_AND_SUMMARIZE 正向判定：线上 QU 走用户 LLM
         # （deepseek-v4-flash），实测把所有「推荐 N 条 X」都判成 GENERAL_LIST
         # （从不输出 search_and_summarize），正向判定会让精排大面积漏触发——排除法。
@@ -286,7 +417,7 @@ def retrieve_pipeline(
                 try:
                     from omnibox_agent.services.rerank_service import rerank
                     # rerank 服务内部把 relevance_score 写回 item["rerank_score"]
-                    # （0~1，不覆盖 rrf_score）；下游 fit_budget/_drill_comments
+                    # （0~1，不覆盖 rrf_score）；下游 fit_budget
                     # 按 rerank_score 优先定序、缺省回退 rrf_score（quality_gate.py）。
                     ordered = rerank(search_query, cands, top_n=len(cands))
                     # content_id 统一 str 化后再建集合：Chroma metadata 为 str、
@@ -297,7 +428,7 @@ def retrieve_pipeline(
                     ordered_ids = {str(it["content_id"]) for it in ordered}
                     fused = ordered + [it for it in fused
                                        if str(it["content_id"]) not in ordered_ids]
-                    log.info("rerank applied: %d candidates reranked (limit_count=%d)",
+                    log.info("rerank applied: %d candidates reranked (limit_count=%s)",
                              len(ordered), limit_count)
                 except Exception as e:
                     log.warning("rerank fallback to RRF order: %s", e)
@@ -307,18 +438,7 @@ def retrieve_pipeline(
                                 data={"reason": str(e)[:200]})
 
     # Statistics derived from the fused set (consistent with what is shown).
-    total_count = len(fused)
-    if qu_result.intent == Intent.COUNT:
-        # Pure count queries report the user's library size with filters but
-        # WITHOUT keywords — a plain filtered COUNT, no FULLTEXT/LIKE — so
-        # "how many" stays accurate instead of keyword-gated at 0.
-        total_count = count_with_filters(
-            account_ids=account_ids,
-            time_start=time_start,
-            time_end=time_end,
-            platform=platform,
-            favorite_only=favorite_only,
-        )
+    # total_count 已由候选层统计（COUNT 走 count_with_filters；§5.3 首次检索值）。
     platform_dist: dict[str, int] = {}
     for item in fused:
         pn = item.get("platform_name") or item.get("platform") or "unknown"
@@ -340,19 +460,9 @@ def retrieve_pipeline(
 
     # Enrich fused items with summary text so the CRAG gate / refinement can
     # judge on real content. Fused dicts only carry `title` by default, so the
-    # gate would otherwise see empty bodies and mis-judge everything.
-    for item in top_n:
-        cid = item["content_id"]
-        detail = content_map.get(cid)
-        # 修复：fused item 的 content_id 是 str（Chroma metadata），content_map
-        # 的 key 是 int（MySQL id），类型不匹配会导致 get 恒 None → summary 永远
-        # 补不上，正文只能残留在 document 字段。此处对 str 数字做 int 回退。
-        if detail is None and isinstance(cid, str) and cid.isdigit():
-            detail = content_map.get(int(cid))
-        if detail:
-            summary = detail.get("summary", "") or ""
-            item.setdefault("summary", summary)
-            item.setdefault("content", summary)
+    # gate would otherwise see empty bodies and mis-judge everything. 同时为
+    # Chroma document 缺失的条目补 summary 兜底（见 _enrich_fused_items）。
+    _enrich_fused_items(top_n, content_map)
 
     # Ask 追踪：检索完成（§4.2 qa.retrieve）—— 记录命中数
     from omnibox_agent.core.trace_recorder import trace_event
@@ -366,9 +476,203 @@ def retrieve_pipeline(
                 })
 
     return RetrievalOutput(
-        vector_results=vector_results,
+        # vector_results 在候选层重构后只存在于 retrieve_candidates 内部；
+        # 该字段无消费方，置空避免 NameError（与收口层返回一致）。
+        vector_results=[],
         fulltext_results=[],
         fused_items=top_n,
+        total_count=total_count,
+        platform_dist=platform_dist,
+        content_map=content_map,
+    )
+
+
+# ── 最终收口层（三阶段方案 §4：候选层之上的唯一收口点） ─────────────────
+
+
+def _merge_order_without_rerank(
+    mains: list[dict],
+    rrf_k: int,
+    semantic: bool,
+) -> list[dict]:
+    """rerank 不可用时的跨轮统一分数口径（§5.3，两条路径互为兜底）。
+
+    semantic（语义类、各候选带 _pool_rank/_loop_round）→ 统一重算 RRF：
+      丢弃各轮池内原始分，以合并集内记录的池内名次重算统一 1/(k+rank)
+      贡献和——所有候选共享同一排名空间，避免小池头部（补检池
+      max_results_per_search 量级）借池内相对分反超初始大池；
+    否则（时间列举/计数/列举/分类，或来源信息缺失）→ 保序追加 + 哨兵分：
+      补检项排序分置为低于初始轮最低分的哨兵值，保证 fit_budget 收口
+      重排后仍维持「初始候选在前、补检按轮次保序在后」。
+    """
+    can_recompute = semantic and all(
+        it.get("_pool_ranks") and "_loop_round" in it for it in mains)
+    if mains and can_recompute:
+        for it in mains:
+            it["rrf_score"] = sum(
+                1.0 / (rrf_k + r + 1) for r in it["_pool_ranks"])
+        mains.sort(key=lambda x: x["rrf_score"], reverse=True)
+        return mains
+
+    initials = [it for it in mains if it.get("_loop_round", 0) == 0]
+    added = [it for it in mains if it.get("_loop_round", 0) != 0]
+    if not added:
+        return mains
+    min_score = min(
+        (float(it.get("rrf_score", 0.0) or 0.0) for it in initials),
+        default=0.0)
+    sentinel = min_score - 1.0
+    # 补检项按（轮次, 轮内名次）保序，哨兵分递减——fit_budget 按分重排后
+    # 全部位于初始候选之后，且轮间/轮内顺序不变
+    added.sort(key=lambda x: (x.get("_loop_round", 0),
+                              (x.get("_pool_ranks") or [0])[-1]))
+    for i, it in enumerate(added):
+        it["rrf_score"] = sentinel - i
+    return initials + added
+
+
+def finalize_retrieval(
+    candidates: list[dict],
+    original_qu: QueryUnderstandingResult,
+    account_ids: list[str],
+    retrieval_cfg: Any = None,
+    generation_cfg: Any = None,
+    *,
+    initial_total_count: int | None = None,
+    eff_top_n: int | None = None,
+    user_id: str = "",
+) -> RetrievalOutput:
+    """最终收口层（§4）：跨轮/跨查询候选 → effective RetrievalOutput。
+
+    顺序（验收 #13）：去重 → 唯一一次全局重排（rerank 可用时用**原问题**
+    精排；否则 §5.3 统一重算 / 保序兜底）→ 话题记忆微调（软信号）→
+    按分数截断 → **一次**详情加载（SQL）→ **一次** fit_budget
+    （详情富化之后）→ 构造输出。
+
+    - 评论命中不进全局重排、截断后附尾、不受上限约束（§4 不变量，验收 #20）；
+    - total_count 保留首次检索统计值（§5.3，禁止跨轮累加）；
+    - 截断上限 = min(eff_top_n（有界查询）, finalize_max_items)，约束 SQL 行数；
+    - user_id：话题检索记忆微调属主（user_code），空则跳过微调。
+
+    candidates：合并候选（按轮次顺序排列；各项可带 _loop_round / _pool_ranks）。
+    """
+    if retrieval_cfg is None:
+        retrieval_cfg = get_config().retrieval
+    if generation_cfg is None:
+        generation_cfg = get_config().generation
+
+    # 1. 跨轮按 content_id 去重（按轮次顺序遍历 → 保留初始轮代表；
+    #    同一 content_id 同时命中主通道与评论通道时保留主通道代表）
+    mains: list[dict] = []
+    comments: list[dict] = []
+    seen: set[str] = set()
+    for it in candidates or []:
+        cid = str(it.get("content_id"))
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if it.get("is_comment_match"):
+            comments.append(it)
+        else:
+            mains.append(it)
+
+    # 2. 全局重排：排除法门控与现状精排同口径（非时间列举、非计数/存在、非分类）
+    time_listing = bool(original_qu.recency or original_qu.time_range_start
+                        or original_qu.time_range_end)
+    want_classify = bool(getattr(original_qu, "want_classify", False))
+    intent_is_semantic = (
+        original_qu.intent not in (Intent.COUNT, Intent.EXIST_CHECK)
+        and not want_classify
+    )
+    rerank_usable = bool(retrieval_cfg.rerank_enabled
+                         and retrieval_cfg.rerank_api_key)
+    if intent_is_semantic and not time_listing and rerank_usable and mains:
+        search_query = (original_qu.embedding_query
+                        or original_qu.resolved_query or "")
+        try:
+            from omnibox_agent.services.rerank_service import rerank
+            ordered = rerank(search_query, mains, top_n=len(mains))
+            ordered_ids = {str(it["content_id"]) for it in ordered}
+            mains = ordered + [it for it in mains
+                               if str(it["content_id"]) not in ordered_ids]
+        except Exception as e:
+            log.warning("finalize rerank fallback to unified order: %s", e)
+            from omnibox_agent.core.trace_recorder import trace_event
+            trace_event("qa.rerank_fallback", phase="qa",
+                        data={"reason": str(e)[:200], "stage": "finalize"})
+            mains = _merge_order_without_rerank(
+                mains, retrieval_cfg.rrf_k, semantic=True)
+    else:
+        mains = _merge_order_without_rerank(
+            mains, retrieval_cfg.rrf_k,
+            semantic=intent_is_semantic and not time_listing)
+
+    # 2.5 话题检索记忆排序微调（§19，问题③修复）：统一排序之后、截断之前——
+    # 乘 fit_budget 实际读取的权威排序分（rerank_score 优先，否则
+    # rrf_score），精排 / 统一重算 / 保序三条定序路径一视同仁，不再被
+    # 定序覆盖。软信号只换相近分条目；加权后按同一权威分重排，使微调
+    # 能影响截断边界。只改分不改成员；无 user_id 或无命中时零改动。
+    if user_id and mains:
+        try:
+            from omnibox_agent.services.retrieval_memory import apply_topic_boost
+            if apply_topic_boost(mains, user_id,
+                                 original_qu.resolved_query or ""):
+                def _boost_key(it: dict) -> float:
+                    rs = it.get("rerank_score")
+                    if rs is not None:
+                        return float(rs)
+                    return float(it.get("rrf_score", it.get("score", 0.0)) or 0.0)
+                mains.sort(key=_boost_key, reverse=True)
+        except Exception:  # noqa: BLE001 —— 微调 best-effort
+            pass
+
+    # 3. 截断（非评论）：用户条数限制优先，再受收口上限约束；评论附尾不受限
+    cap = int(get_config().retrieval_loop.finalize_max_items)
+    if eff_top_n is not None:
+        cap = min(int(eff_top_n), cap)
+    mains = mains[:cap]
+    final_items = mains + comments
+
+    # 4. 统计：total_count 保留首次检索统计值（§5.3）；平台分布按最终集合重算
+    total_count = (initial_total_count
+                   if initial_total_count is not None else len(final_items))
+    platform_dist: dict[str, int] = {}
+    for item in final_items:
+        pn = item.get("platform_name") or item.get("platform") or "unknown"
+        platform_dist[pn] = platform_dist.get(pn, 0) + 1
+
+    # 5. 一次详情加载（SQL）+ 富化（验收 #13：详情先于预算、全程只调一次）
+    top_ids = [item["content_id"] for item in final_items]
+    content_details = get_content_by_ids(top_ids, account_ids)
+    content_map = {c["id"]: c for c in content_details}
+    _enrich_fused_items(final_items, content_map)
+
+    # 6. 唯一一次 fit_budget（从 RetrieveStep 迁入；预算选择与现状语义一致，
+    #    失败保留全量——与现状 fail-open 一致）
+    if not original_qu.explicit_limit or want_classify:
+        budget = generation_cfg.unbounded_context_token_budget
+    else:
+        budget = generation_cfg.context_token_budget
+    try:
+        from omnibox_agent.services.quality_gate import fit_budget
+        final_items = fit_budget(final_items, budget)
+    except Exception as e:
+        log.warning("finalize fit_budget failed (keep full): %s", e)
+
+    # Ask 追踪：检索完成（与现状 qa.retrieve 同口径）
+    from omnibox_agent.core.trace_recorder import trace_event
+    trace_event("qa.retrieve", phase="qa",
+                data={
+                    "rewritten_query": (getattr(original_qu, "rewritten_query", None) or "")[:200],
+                    "hit_count": len(final_items),
+                    "top_k": len(final_items),
+                    "platforms": platform_dist,
+                })
+
+    return RetrievalOutput(
+        vector_results=[],
+        fulltext_results=[],
+        fused_items=final_items,
         total_count=total_count,
         platform_dist=platform_dist,
         content_map=content_map,
@@ -485,18 +789,6 @@ def _rrf_fusion(
     return result
 
 
-def _parse_tags(tags_str: str) -> list[str]:
-    """Parse tags from JSON array string or comma-separated string."""
-    if not tags_str:
-        return []
-    try:
-        parsed = json.loads(tags_str)
-        if isinstance(parsed, list):
-            return [str(t) for t in parsed]
-    except (json.JSONDecodeError, TypeError):
-        pass
-    # Try comma-separated
-    return [t.strip() for t in tags_str.split(",") if t.strip()]
 
 
 def _any_tag_match(qu_tags: list[str], item_tags: list[str]) -> bool:
@@ -506,213 +798,5 @@ def _any_tag_match(qu_tags: list[str], item_tags: list[str]) -> bool:
     return bool(qu_set & item_set)
 
 
-def _build_system_prompt(
-    qu_result: QueryUnderstandingResult,
-    top_items: list[dict],
-    content_map: dict[int, dict],
-    total_count: int,
-    platform_dist: dict[str, int],
-) -> str:
-    """Build enhanced system prompt with retrieval context."""
-    intent = qu_result.intent
-
-    # 注入当前时间（CST）：统一从 system_context 取（P0 收口）。回答 LLM 需要
-    # 知道"今天"是几号，才能判断条目收藏时间是否在今天/昨天/最近N天内。
-    from omnibox_agent.services.system_context import time_fact
-
-    parts = ["你是 OmniHub Ask，回答必须严格基于用户的私人收藏库。\n"]
-    parts.append(time_fact())
-
-    # Retrieval stats
-    parts.append(f"【检索统计】共找到 {total_count} 条相关内容")
-    # 检索时间范围：用户明确给了时间窗（今天/最近一周等）时告知本次检索的
-    # 具体起止，LLM 据此核对条目收藏时间并组织回答。
-    ts, te = qu_result.time_range_start, qu_result.time_range_end
-    if ts is not None or te is not None:
-        ts_s = ts.strftime("%Y-%m-%d %H:%M") if ts else "-"
-        te_s = te.strftime("%Y-%m-%d %H:%M") if te else "-"
-        parts.append(f"（检索时间范围：{ts_s} ~ {te_s}，仅返回该时间段内的收藏）")
-    # 平台分布展示规则：
-    #  - 用户明确排除平台分组（"不按平台分类"）→ 永不展示
-    #  - 用户要求按主题/标签/类型等非平台维度分类 → 不展示（避免带偏）
-    #  - 用户要求按平台分类，或只是普通计数/列举（无分类意图）→ 展示
-    # 这样普通"我有多少收藏"仍保留平台分布，但分类场景不再默认按平台带偏。
-    show_platform_dist = (
-        bool(platform_dist)
-        and not getattr(qu_result, "exclude_platform", False)
-        and (
-            getattr(qu_result, "classify_by", None) == "platform"
-            or not getattr(qu_result, "want_classify", False)
-        )
-    )
-    if show_platform_dist:
-        dist_str = "，".join(f"{plat}: {cnt}条" for plat, cnt in sorted(platform_dist.items()))
-        parts.append(f"（平台分布: {dist_str}）")
-    parts.append("\n")
-
-    # Items
-    if top_items:
-        parts.append("【召回到的相关条目】\n")
-        for i, item in enumerate(top_items):
-            cid = item["content_id"]
-            detail = content_map.get(cid, {})
-            title = detail.get("title") or item.get("title", "无标题")
-            platform = detail.get("platform_name") or item.get("platform_name", "")
-            author = detail.get("author_name") or item.get("author_name", "")
-            summary = detail.get("summary") or ""
-            collected = item.get("collected_at", "")
-            tags = item.get("tags", "")
-
-            # Truncate summary
-            if len(summary) > 200:
-                summary = summary[:200]
-
-            # 向量库 document：media 向量的图片解析内容（价目表、菜品名等）
-            # 和 main 向量的正文。这些是向量库里实际嵌入的文本，比 MySQL summary
-            # 更完整（summary 可能为空），渲染进 prompt 让 LLM 能看到图片解析结果。
-            media_text = str(item.get("media_text") or "").strip()
-            main_text = str(item.get("main_text") or "").strip()
-            # main_text 和 summary 可能重复（都来自正文），只补充非重复部分
-            if main_text and main_text != summary and summary not in main_text:
-                if len(main_text) > 200:
-                    main_text = main_text[:200]
-            else:
-                main_text = ""
-            if media_text:
-                # 截断：单条 media document 可能含多张图解析，取前 300 字符
-                if len(media_text) > 300:
-                    media_text = media_text[:300]
-
-            # 评论区兜底检索：该条目正文未含问题答案语义（gate 判定无
-            # relevant、仅 topic_relevant）时附上的评论全文。答案可能
-            # 藏在评论区（如"地点在哪里"→评论里的地址），生成时须阅读。
-            comments_text = str(item.get("comments_text") or "").strip()
-
-            # 评论补充命中：正文未直接匹配查询，仅评论区提及。标注出来，
-            # 让 LLM 知道该条目的正文可信度低于主/媒体命中。
-            match_tag = "（评论补充命中：正文未直接匹配，仅评论区提及）" if item.get("is_comment_match") else ""
-
-            parts.append(f"{i + 1}. [{platform} / @{author}] {title}{match_tag}")
-            parts.append(f"  content_id: {cid}")
-            if summary:
-                parts.append(f"  摘要: {summary[:200]}")
-            if main_text:
-                parts.append(f"  正文: {main_text}")
-            if media_text:
-                parts.append(f"  图片解析: {media_text}")
-            if comments_text:
-                parts.append(f"  评论区: {comments_text}")
-            if tags:
-                parts.append(f"  标签: {tags}")
-            parts.append(f"  收藏时间: {collected[:10]}")
-            parts.append("")
-    else:
-        parts.append("【召回结果】未找到相关条目。\n")
-
-    # 分类标签分布：当用户要求分类且非平台维度时，作为分组提示提供给 LLM。
-    tag_dist: dict[str, int] = {}
-    for _it in top_items:
-        _d = content_map.get(_it.get("content_id"), {})
-        _raw = _d.get("tags") or _it.get("tags", "")
-        for _t in _parse_tags(_raw):
-            if _t:
-                tag_dist[_t] = tag_dist.get(_t, 0) + 1
-    top_tags = sorted(tag_dist.items(), key=lambda x: -x[1])[:12]
-
-    # Intent-specific instructions
-    parts.append("【回答要求】")
-    parts.append("- 使用 Markdown 格式回答，遵循以下排版规范：")
-    parts.append("  * 标题：用 `##` 作主标题，`###` 作子标题，不要跳级；单条回答最多两层标题")
-    parts.append("  * 列表：并列要点用 `-` 无序列表；有顺序/步骤用 `1.` 有序列表；列表项之间不空行")
-    parts.append("  * 加粗：仅对关键结论、数字、平台名/作者名等需要强调的信息用 `**加粗**`，不要整句加粗")
-    parts.append("  * 引用：引用条目原文用 `> ` 引用块，引用块内不再嵌套列表")
-    parts.append("  * 代码/链接：路径、命令、ID 等用反引号 `` ` `` 包裹")
-    parts.append("  * 分隔：不同主题之间用 `---` 分隔线隔开；段落之间空一行，保持留白")
-    parts.append("  * 表格：分类统计、多维度对比优先用 Markdown 表格呈现")
-    parts.append("  * 禁止：不输出 HTML 标签、不滥用代码块包裹普通文本、不为单句话加标题")
-    parts.append("- **超链接规则（重要）**：当你在回答中提到具体的收藏条目时，必须使用 Markdown 超链接格式：")
-    parts.append("  `[条目标题](content://条目的content_id)`")
-    parts.append("  例如：`[收藏条目标题](content://123)` — 用户点击即可跳转到该条目详情页")
-    parts.append("  注意：content_id 已在上方每个条目中标注，请使用真实的 content_id 值")
-    parts.append("  对于非收藏条目的普通链接（如外部网址），仍使用 `[文本](url)` 格式")
-    parts.append("- **正文格式（重要）**：不要在正文中用列表（`-` 或 `1.`）形式罗列收藏项目。")
-    parts.append("  所有提到的收藏项目应该用内联 `[标题](content://content_id)` 格式在叙述中提及，")
-    parts.append("  或者完全省略（因为小程序的胶囊会自动展示所有提到的项目）。")
-    parts.append("  正文应该是一个连贯的叙述段落，而不是项目列表。分类介绍用文字描述，")
-    parts.append("  不要用 `- **分类名**：item1、item2、item3` 这种形式。")
-    if intent == Intent.EXIST_CHECK:
-        parts.append(f"- 用户问\"有没有\"相关内容：共找到 {total_count} 条，请回答\"有\"或\"没有\"")
-        parts.append("- 如果 total_count > 0，说\"有\"并列出前几条")
-        parts.append("- 如果 total_count = 0，说\"未在你的收藏中找到相关内容\"")
-    elif intent == Intent.COUNT:
-        parts.append(f"- 用户问数量：直接回答共 {total_count} 条")
-        if getattr(qu_result, "exclude_platform", False):
-            parts.append("- 用户要求不按平台分类：不要展示平台分布，改为按主题/标签/内容类型补充说明")
-        else:
-            parts.append("- 如果用户问了平台分布，可以补充说明")
-    elif intent == Intent.GENERAL_LIST:
-        parts.append("- 这是泛化列举查询，请概括性介绍用户的收藏内容")
-        parts.append("- 分类介绍时优先按主题/标签/内容类型分组，不要默认按平台分组")
-    else:
-        parts.append("- 仅基于以上条目回答用户问题")
-        parts.append("- 引用具体条目时，使用超链接格式 `[条目标题](content://content_id)` 而非纯序号标注")
-        if not getattr(qu_result, "explicit_limit", False):
-            # Unbounded aggregation / analysis queries (e.g. 口味/菜系偏好分析):
-            # the whole召回集 reaches the LLM, so allow a fuller structured
-            # analysis instead of the 300-char terse cap.
-            parts.append("- 这是分析/聚合类问题，请基于召回的条目进行结构化分析，"
-                         "可用表格/列表归纳偏好与规律，篇幅以内容充分为准")
-        else:
-            parts.append("- 控制在 300 字以内，简明扼要")
-        parts.append("- 信息不足时直接说\"未在你的收藏中找到相关信息\"")
-        parts.append("- 不要编造未在条目中出现的信息")
-        parts.append("- 标记为『评论补充命中』的条目仅凭评论区命中，正文可能未直接涉及该主题；"
-                     "引用时须以正文/摘要为准，评论信息只能作为辅助线索，不得当作条目正文内容描述")
-        if any(item.get("comments_text") for item in top_items):
-            parts.append("- 带『评论区』信息的条目：其正文被判定未直接回答问题，答案可能藏在评论区；"
-                         "回答前务必阅读这些评论内容，若答案在评论中请如实引用并注明\"来自该条目的评论区\"，"
-                         "不要因正文缺失而回答\"没有相关信息\"")
-
-    # 分类指令：用户要求"将收藏分类"时，强制按主题/标签/内容类型分组，
-    # 并在明确"不按平台分类"时禁止平台分组（覆盖上面的平台偏向）。
-    classify_inst = _classify_instruction(qu_result, top_tags)
-    if classify_inst:
-        parts.append(classify_inst)
-
-    return "\n".join(parts)
 
 
-def _classify_instruction(qu_result: "QueryUnderstandingResult", top_tags: list) -> str | None:
-    """Build a classification instruction honoring the user's grouping intent.
-
-    Returns None when the user did NOT ask to classify. Otherwise instructs the
-    LLM to group by theme/tag/type (never platform unless explicitly requested),
-    and forbids platform grouping when the user said "不按平台分类".
-    """
-    if not getattr(qu_result, "want_classify", False):
-        return None
-
-    tag_hint = ""
-    if top_tags:
-        tag_str = "，".join(f"{t}: {c}" for t, c in top_tags)
-        tag_hint = f" 可参考的标签分布（按条数降序）: {tag_str}。"
-
-    if getattr(qu_result, "exclude_platform", False):
-        return ("- 用户要求对收藏**分类**，且明确**不要按平台**分类。"
-                "请改用【主题/标签/内容类型】等非平台维度对条目分组，"
-                "禁止以平台作为分组依据，也不要展示平台分布表。"
-                "先给出收藏总数，再按非平台维度分类列举，并给出每类条数。" + tag_hint)
-
-    dim = getattr(qu_result, "classify_by", None)
-    if dim == "theme":
-        return "- 用户要求按【主题/话题】对收藏分类。先给总数，再按主题分组列举，不要按平台分组。" + tag_hint
-    if dim == "tag":
-        return "- 用户要求按【标签】对收藏分类。先给总数，再按标签分组列举，不要按平台分组。" + tag_hint
-    if dim == "type":
-        return "- 用户要求按【内容类型】对收藏分类（如美食/穿搭/数码等）。先给总数，再按内容类型分组列举，不要按平台分组。" + tag_hint
-    if dim == "platform":
-        return ("- 用户要求按【平台】对收藏分类。先给总数，再按平台分组列举"
-                "（可配合上方平台分布）。")
-    # 未指定维度：默认主题/标签，不要平台
-    return ("- 用户要求对收藏**分类**但未指定维度。请默认按【主题/标签/内容类型】分组，"
-            "不要按平台分组，也不要展示平台分布表。先给总数，再分类列举。" + tag_hint)

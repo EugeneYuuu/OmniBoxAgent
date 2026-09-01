@@ -2,14 +2,20 @@
 
 记忆系统接线（MEMORY_HARNESS_INTEGRATION_DESIGN.md §4.5，V2.0）：
   - 记忆的初始化/持久化/收尾三钩子已整体平移进 MemoryManager（harness.memory_manager），
-    本路由只留调用：setup_request / persist_event / teardown。
+    本路由只留调用：setup_request / teardown；持久化经事件总线
+    stream_event → MemorySubscriber（三期 4.2 订阅者化，时序等价：发帧前落库）。
   - 请求开始：append_user（status=pending，request_id 幂等）+ 会话上下文重建
     （request_input["session_context"]，三条管线统一消费）+ QU/judge 历史源切换
     + 长期记忆 recall（request_input["long_term"]，管线 suffix 只读此字段）。
   - done 事件：append_assistant + 同步压缩（压缩顺带提取长期记忆候选）；
     clarify 事件：澄清提问上树；客户端中断/异常：mark_interrupted（best-effort）。
   - manager 为 None（两开关 env 全关）时全部跳过——与改造前逐字节等价（回归基线）。
-  - done 帧 metadata.memory 只读可观测字段由 _annotate_done_memory 追加（展示层职责，留在本文件）。
+  - done 帧 metadata.memory 只读可观测字段由 MemorySubscriber 注记
+    （三期 4.2 随持久化一起收编到 services/event_subscribers.py）。
+
+事件总线（三期 4.2）：请求级 EventBus 在记忆初始化后挂载（contextvar，
+管线子任务/线程池自动穿透），turn_start/turn_done/stream_event 在本路由
+发布；装配见 services/event_subscribers.attach_ask_subscribers。
 """
 
 import asyncio
@@ -21,39 +27,19 @@ from fastapi import APIRouter, Query, Request
 from starlette.responses import JSONResponse, StreamingResponse
 
 from omnibox_agent.agent.context import AgentContext
+from omnibox_agent.agent.orchestration.router import IntentRoute
+from omnibox_agent.agent.orchestration.intent_recognizer import (
+    _rule_is_greeting,
+    build_intent_clarify_event,
+    reconstruct_intent_from_clarify_resume,
+)
+from omnibox_agent.agent.events import AgentEvent, EventBus, emit, set_event_bus
 from omnibox_agent.models.ask import AskRequest
-from omnibox_agent.services.ai_config_store import get_user_ai_config
 from omnibox_agent.api.lifecycle import get_harness
 
 log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["ask"])
-
-
-def _annotate_done_memory(event_line: str, memory_state: dict) -> str:
-    """done 帧追加只读可观测字段 metadata.memory（§8；前端不消费时静默忽略）。"""
-    if not memory_state.get("user_entry_id"):
-        return event_line
-    try:
-        ev = json.loads(event_line)
-    except (ValueError, TypeError):
-        return event_line
-    if ev.get("event") != "done":
-        return event_line
-    data = ev.setdefault("data", {})
-    meta = data.setdefault("metadata", {})
-    meta["memory"] = {
-        "summary": bool(memory_state.get("summary")),
-        "recent_turns": memory_state.get("recent_turns", 0),
-        "compacted": bool(memory_state.get("summary")),
-        # 长期记忆命中可观测（§19.3 冒烟 1）：注入 profile/记忆片段或 L3 命中任一 → True
-        "long_term_hit": bool(
-            (memory_state.get("long_term") or {}).get("profile_text")
-            or (memory_state.get("long_term") or {}).get("memory_text")
-            or (memory_state.get("long_term") or {}).get("l3_hit") or []
-        ),
-    }
-    return json.dumps(ev, ensure_ascii=False) + "\n"
 
 
 def _resolve_request_id(request: AskRequest, raw_request: Request) -> str:
@@ -182,28 +168,6 @@ async def ask_stream(request: AskRequest, raw_request: Request):
             error_msg="short_query",
         )
 
-    # Resolve AI config: DB first, request fallback
-    ai_config = request.ai_config or {}
-    db_ai_config = get_user_ai_config(request.user_id)
-    if db_ai_config:
-        ai_config = {**db_ai_config, **ai_config}
-
-    if not ai_config.get("apiKey"):
-        async def _no_key():
-            yield json.dumps({"event": "error", "data": {
-                "reason": "用户没有提供 API Key，无法完成任务。请先在设置中接入你的模型服务（API Key / Base URL / 模型名）后再使用问答功能",
-                "code": "no_api_key",
-            }}, ensure_ascii=False) + "\n"
-        return _finalize(
-            StreamingResponse(
-                _no_key(),
-                media_type="application/x-ndjson",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            ),
-            status="error",
-            error_msg="no_api_key",
-        )
-
     # 澄清启用开关：后端经 X-Clarify-Enabled 请求头透传，body 兜底（灰度开关）
     clarify_header = raw_request.headers.get("X-Clarify-Enabled")
     if clarify_header is not None:
@@ -222,7 +186,6 @@ async def ask_stream(request: AskRequest, raw_request: Request):
         "favorite_only": request.favorite_only,
         "scope": request.scope,
         "history": request.history or [],
-        "ai_config": ai_config,
         "clarify_enabled": clarify_enabled,
         "clarify_count": request.clarify_count if request.clarify_count is not None else 0,
     }
@@ -231,6 +194,14 @@ async def ask_stream(request: AskRequest, raw_request: Request):
     # 无论是否为 resume，都透传（首次请求也可能在之后被分配 session，由后端在 clarify 帧
     # 返回后回填，因此首发时为 None 属正常；None 不会被缓存计数）。
     request_input["clarify_session_id"] = request.clarify_session_id
+
+    # 阶段三 · 意图识别澄清计数：与路由后澄清（ClarifySessionCounter，pipeline.py 内
+    # `not resume_context` 时 reset）保持同源语义——新提问（无 resume_context）重置该
+    # 链路计数，避免后端复用同一 clarify_session_id 时上一个提问的澄清跨问题累计、误触
+    # §6.3 降级上限。resume（带 resume_context）不重置，保证单次澄清链路内计数连续。
+    if not request.resume_context:
+        from omnibox_agent.services.clarify import intent_clarify_counter
+        intent_clarify_counter.reset(request.clarify_session_id)
 
     # resume（澄清恢复）：透传后端缓存的上下文快照与用户回答元信息
     if request.clarify_session_id:
@@ -271,148 +242,286 @@ async def ask_stream(request: AskRequest, raw_request: Request):
         trace_id=trace_id,
     )
 
-    # 记忆系统初始化（best-effort）：append_user + session_context + QU 历史源切换
-    # + 长期记忆 recall（MemoryManager.setup_request，§4.5）。
-    # 放在复杂度判定之前，使 classifier 也能吃到 Session Tree 历史。
-    memory_state = (await memory.setup_request(request_input, ai_config, request_id)
-                    if memory else {})
-
-    # R7/R9/R10：会话内指代查询的路由主判据 = **是否发生检索**。
-    #   - 纯回顾（referential=True 且 need_retrieval=False，如「总结上面的内容」）：
-    #     答案在会话记忆里，不检索 → 走 stream_conversation_pipeline（单步会话作答）。
-    #   - 需要检索（referential=True 且 need_retrieval=True，如「第三点有哪些推荐的」
-    #     「根据第三点的收藏内容进行分析」）：**按正常流程走复杂度判断**
-    #     （simple QA 或 complex DAG），会话上下文只是检索输入的一环——
-    #     复杂度由 LLM 语义判定（R10），不因"涉及会话"强制压成单步。
-    # R9 语义判定：规则正则作零成本短路（命中直接判 referential=True），未命中
-    # 模糊地带交给 LLM judge（judge_conversation_referential）。
-    # resume 请求（澄清回答）不参与本判定——路由上 resume 恒优先，judge 是纯浪费。
-    if request.clarify_session_id:
-        is_conversation_referential = False
-        conv_need_retrieval = False
-        conv_resolved_query = ""
-        log.info("Conversation-referential judge skipped (resume request)")
-    else:
-        from omnibox_agent.services.clarify import judge_conversation_referential
-        conv_judge = await judge_conversation_referential(
-            request.query.strip() if request.query else "",
-            request_input.get("history") or [],
-            ai_config,
-        )
-        is_conversation_referential = conv_judge["referential"]
-        # R10：LLM judge 判定的会话指代（含编号/指代，R6 正则覆盖不到的）——
-        # 即使 need_retrieval=True 走 simple 检索路径，也不应弹澄清气泡
-        # （graph_qa._maybe_clarify_qa 消费此标记跳过澄清）。
-        if is_conversation_referential:
-            request_input["_conv_referential"] = True
-            if conv_judge.get("source") == "llm":
-                # LLM 判定：referential/need_retrieval/resolved_query 均可信
-                conv_need_retrieval = conv_judge["need_retrieval"]
-                conv_resolved_query = conv_judge.get("resolved_query") or ""
-            else:
-                # 规则短路（正则命中）：只负责 referential——检索与否不能硬编码 True
-                # （「上面说的什么」是纯回顾，不应检索），用 R8 规则按提问+会话记忆判断。
-                from omnibox_agent.agent.stream_pipeline import _should_retrieve_for_conversation
-                _recent = request_input.get("session_context", {}).get("recent") \
-                    or request_input.get("history") or []
-                conv_need_retrieval = _should_retrieve_for_conversation(
-                    request.query.strip() if request.query else "", _recent)
-                conv_resolved_query = ""
-        else:
-            conv_need_retrieval = False
-            conv_resolved_query = ""
-        # 需要检索时：把 resolved_query 注入下游（simple/complex 检索词优先用它，
-        # 解决「第三点」这类编号/指代在 QU 里不一定能消解的问题）
-        if conv_need_retrieval and conv_resolved_query:
-            request_input["_conv_resolved_query"] = conv_resolved_query
-        log.info("Conversation-referential judge: referential=%s need_retrieval=%s source=%s resolved_query=%r",
-                 is_conversation_referential, conv_need_retrieval,
-                 conv_judge.get("source") if is_conversation_referential else "n/a",
-                 conv_resolved_query[:50])
-        trace_event("ask.conv_judge", phase="ask", data={
-            "referential": is_conversation_referential,
-            "need_retrieval": conv_need_retrieval,
-            "source": conv_judge.get("source") if is_conversation_referential else "n/a",
-            "resolved_query": conv_resolved_query[:80],
-        })
-
-    # R10：纯回顾（referential 且不检索）走会话记忆单步管线，语义等效 simple；
-    # 需要检索的会话指代查询走正常复杂度判断（不在此标记）。
-    if is_conversation_referential and not conv_need_retrieval:
-        trace_event("ask.classify", phase="ask", data={
-            "type": "simple",
-            "reason": "会话内指代纯回顾，会话记忆单步作答",
-        })
-        set_complexity(recorder, "simple")
-
-    # --- Complexity classification (only when DAG path is enabled) ---
-    # R10：仅对"纯回顾"跳过复杂度分类；需要检索的会话指代查询正常走复杂度判断。
+    # 记忆初始化 / 事件总线装配 / 会话指代判定 / 复杂度判定 / 路由决策
+    # （原串行执行于返回 StreamingResponse 之前）整体移入 event_generator：
+    # 首帧前 2 次完整 LLM 往返（judge + classify）+ 1 次向量 recall 的静默
+    # 是"迟迟看不到思考过程"的根因；现在先发 meta+thinking 首帧，再并行判定。
     creative_cfg = cfg.creative
-    if creative_cfg.mode != "off" and not (is_conversation_referential and not conv_need_retrieval):
-        from omnibox_agent.services.complexity_classifier import classify_complexity
-        try:
-            complexity = await classify_complexity(
-                query=request.query.strip(),
-                history=request_input.get("history"),
-                ai_config=ai_config,
-            )
-            ctx.artifacts["complexity"] = complexity
-            log.info("Complexity (stream): type=%s reason=%s", complexity.type, complexity.reason)
-            # Ask 追踪：复杂度判定（§4.1 ask.classify）
-            trace_event("ask.classify", phase="ask", data={
-                "type": complexity.type,
-                "reason": (complexity.reason or "")[:200],
-            })
-            set_complexity(recorder,
-                           "complex" if complexity.type == "complex" else "simple")
-        except Exception as e:
-            log.warning("Complexity classifier failed (stream): %s, defaulting to simple QA", e)
-            trace_event("ask.classify.fallback", phase="ask", level="warn",
-                        message=str(e)[:200])
-
-    # --- Route ---
-    from omnibox_agent.agent.orchestration.router import ComplexityRouter
-    route = ComplexityRouter().route(ctx)
-    if is_conversation_referential and not conv_need_retrieval:
-        # R10：纯回顾会话指代查询走会话记忆管线，路由标记为 conversation 便于追踪；
-        # 需要检索的会话指代查询走正常 simple/complex 流程（route 由复杂度决定）。
-        route = "conversation"
-    log.info("Route decision (stream): %s", route)
-    # Ask 追踪：路由决策（§4.1 ask.route）
-    trace_event("ask.route", phase="ask", data={"route": route})
-    set_route(recorder, route)
 
     async def event_generator():
         """Generate NDJSON events based on complexity route.
 
-        首帧 meta 帧携带 requestId（§5.2 回传契约）；流式结束统一收尾追踪。
-        客户端断开支持：每轮事件前检查 is_disconnected，断开即向 pipeline
-        注入 asyncio.CancelledError 级联取消（可中断挂起的 httpx/LLM 调用与
-        gather 子任务），并停止后续生成，避免空耗 LLM 调用。
+        首帧 meta + thinking 立即下发（§5.2 回传契约）；路由判定（记忆初始化 /
+        会话指代 judge / 复杂度 classify）在首帧后并行执行，总时延 = max(三路)
+        而非 sum——simple 与 complex（DAG）两条路线共用本段。流式结束统一
+        收尾追踪。客户端断开支持：每轮事件前检查 is_disconnected，断开即向
+        pipeline 注入 asyncio.CancelledError 级联取消（可中断挂起的 httpx/LLM
+        调用与并行子任务），并停止后续生成，避免空耗 LLM 调用。
         """
         final_status = "done"
         final_error = None
+        # 早断开（setup 完成前）时 finally 仍可安全 teardown
+        memory_state: dict = {}
+        # 路由判定并行任务：早断开 / 纯回顾丢弃结果时由 finally 统一收尾，
+        # 防孤儿任务继续空耗 LLM 调用
+        mem_task: asyncio.Task | None = None
+        intent_task: asyncio.Task | None = None
+        greeting_task: asyncio.Task | None = None
         try:
-            # §5.2: 首帧 meta 帧回传 request_id + clarifySupported
+            # §5.2: 首帧 meta 立即回传 request_id + clarifySupported。
+            # route 字段不再携带（路由判定已后移至下方并行段；小程序与后端
+            # 转发层均只消费 requestId/clarifySupported，已核实无依赖）。
             yield json.dumps({"event": "meta", "data": {
                 "requestId": request_id,
-                "route": route,
                 "clarifySupported": clarify_enabled,
             }}, ensure_ascii=False) + "\n"
+            # 首批 thinking：客户端立即看到思考反馈（豆包式，thinking.message
+            # 由小程序直接展示）；后续管线 thinking(parsing) 等帧会接管文案。
+            yield json.dumps({"event": "thinking", "data": {
+                "phase": "routing",
+                "message": "正在理解你的问题",
+            }}, ensure_ascii=False) + "\n"
 
-            # resume：澄清恢复，走 stream_resume_pipeline（跳过 Parse/Retrieve）
-            if request.clarify_session_id:
-                from omnibox_agent.agent.stream_pipeline import stream_resume_pipeline
+            # ── L1 寒暄快筛（阶段一 · 统一意图识别器，§1.5）──
+            # 纯寒暄由 L1 规则命中即终局：不检索、不初始化记忆、不调 LLM，
+            # 接取消逻辑（ensure_future + finally 取消），直接下发 greeting 事件。
+            # 记忆初始化（mem_task）在其后才启动，避免空跑 + finally 误 teardown（§12.4 #4）。
+            _is_greeting = (
+                not request.clarify_session_id
+                and _rule_is_greeting(request.query.strip() if request.query else "")
+            )
+            if _is_greeting:
+                from omnibox_agent.agent.orchestration.intent_recognizer import (
+                    generate_greeting, _DEFAULT_GREETING,
+                )
+                greeting_task = asyncio.ensure_future(
+                    generate_greeting(request.query.strip()))
+                try:
+                    _g = await greeting_task
+                except Exception as e:
+                    log.warning("Greeting generation failed: %r, default", e)
+                    _g = dict(_DEFAULT_GREETING)
+                greeting_task = None  # 已完成，finally 不再 cancel
+                yield json.dumps({"event": "greeting", "data": {
+                    "text": _g.get("greeting", ""),
+                    "suggestions": _g.get("suggestions", []),
+                }}, ensure_ascii=False) + "\n"
+                # done event: let the client finalize and clear the thinking state.
+                # greeting has no token stream, so without done the miniprogram
+                # stays stuck on the "understanding your question" indicator.
+                yield json.dumps({"event": "done", "data": {
+                    "text": _g.get("greeting", ""),
+                    "sessionId": request.session_id,
+                }}, ensure_ascii=False) + "\n"
+                trace_event("ask.intent", phase="ask", data={
+                    "route": "greeting", "source": "l1", "confidence": 1.0})
+                set_route(recorder, "greeting")
+                # greeting 不检索、不依赖记忆：直接收尾（finally 负责 teardown/finalize）
+                return
+
+            # ---- 路由判定并行段（统一意图识别器 L1 + L3 ∥ 记忆初始化）----
+            # 阶段一：删除 judge_task / classify_task 两路并行用户-key LLM 调用，
+            # 改为单次「统一意图识别器」调用（L1 跑 _rule_parse 基线 + L3 合并
+            # judge/classify/QU 一次输出 UnifiedIntentResult，§12.3 阶段一）。
+            # 与记忆初始化并行，总时延 = max(识别器, 记忆) 而非 sum。
+            async def _setup_memory():
+                return (await memory.setup_request(request_input, request_id)
+                        if memory else {})
+
+            async def _recognize():
+                from omnibox_agent.agent.orchestration.intent_recognizer import recognize_intent
+                return await recognize_intent(
+                    request.query.strip() if request.query else "",
+                    request_input.get("history") or [],
+                )
+
+            mem_task = asyncio.ensure_future(_setup_memory())
+            # resume（澄清恢复）跳过统一识别器（§6.5：resume 恒优先，识别器纯浪费）
+            if not request.clarify_session_id:
+                intent_task = asyncio.ensure_future(_recognize())
+
+            # 记忆系统初始化（best-effort）：append_user + session_context + QU
+            # 历史源切换 + 长期记忆 recall（MemoryManager.setup_request，§4.5）。
+            memory_state = await mem_task
+
+            # 三期 4.2 事件总线：请求级实例 + 横切订阅者装配（trace 桥 / 记忆
+            # 持久化 / 澄清审计 / finalize 元数据 / gate 标记）。contextvar
+            # 挂载后管线子任务（ensure_future）与线程池（run_blocking）自动穿透。
+            _bus = EventBus()
+            from omnibox_agent.services.event_subscribers import attach_ask_subscribers
+            attach_ask_subscribers(
+                _bus,
+                memory_manager=memory,
+                memory_state=memory_state,
+                request_id=request_id,
+            )
+            set_event_bus(_bus)
+            await emit("turn_start", phase="ask", request_id=request_id,
+                       user_code=request.user_id or "",
+                       query=(request.query or "")[:200],
+                       has_history=bool(request.history))
+
+            # ── resume 分支 ──
+            # 1) 意图识别澄清恢复（阶段三 · §6.5）：后端回传的 resume_context 带
+            #    intent_clarify 标记 → 跳过 L1/L2/L3，直接还原 _unified_intent
+            #    （cached_route + slots / 候选点选 / B2 重述），随后按正常路线分发
+            #    （带完整检索，与首次请求同构）。
+            # 2) 路由后澄清恢复（现状）：走 stream_resume_pipeline，路由无关。
+            rc = request.resume_context or {}
+            is_intent_clarify_resume = bool(request.clarify_session_id) and bool(rc.get("intent_clarify"))
+
+            if is_intent_clarify_resume:
+                log.info("Unified intent restored from intent-clarify resume")
+                intent = await reconstruct_intent_from_clarify_resume(
+                    rc, request_input, request_input.get("history") or [])
+                # 还原结果直接应用（与 fresh 路径同构），下游管线零改动
+                request_input["_unified_intent"] = intent
+                ctx.artifacts["_unified_intent"] = intent
+                request_input["_conv_referential"] = intent.needs_resolution
+                request_input["_conv_need_retrieval"] = intent.needs_retrieval
+                if intent.resolved_query:
+                    request_input["_conv_resolved_query"] = intent.resolved_query
+                ctx.artifacts["complexity"] = {
+                    "type": "complex" if intent.route == IntentRoute.DAG else "simple",
+                    "source": "intent_clarify_resume",
+                }
+                set_complexity(recorder,
+                               "complex" if intent.route == IntentRoute.DAG else "simple")
+            elif request.clarify_session_id:
+                log.info("Unified intent skipped (route-post resume request)")
+                intent = None
+            else:
+                intent = await intent_task
+                # 把统一结果透传给下游：ParseStep 直接消费 slots（跳过 parse_query），
+                # 并回填三个兼容键（_conv_referential / _conv_need_retrieval /
+                # _conv_resolved_query），下游管线零改动（§12.2 #3）。
+                request_input["_unified_intent"] = intent
+                ctx.artifacts["_unified_intent"] = intent
+                request_input["_conv_referential"] = intent.needs_resolution
+                request_input["_conv_need_retrieval"] = intent.needs_retrieval
+                if intent.resolved_query:
+                    request_input["_conv_resolved_query"] = intent.resolved_query
+                # 观测兼容：保留 complexity 键 + trace（下游观测层可能读取，§12.4 #3）
+                ctx.artifacts["complexity"] = {
+                    "type": "complex" if intent.route == IntentRoute.DAG else "simple",
+                    "source": "unified",
+                }
+                log.info(
+                    "Unified intent: route=%s conf=%.2f needs_retrieval=%s "
+                    "task_complexity=%s needs_resolution=%s",
+                    intent.route.value, intent.confidence, intent.needs_retrieval,
+                    intent.task_complexity, intent.needs_resolution,
+                )
+                trace_event("ask.intent", phase="ask", data={
+                    "route": intent.route.value,
+                    "confidence": intent.confidence,
+                    "needs_resolution": intent.needs_resolution,
+                    "needs_retrieval": intent.needs_retrieval,
+                    "task_complexity": intent.task_complexity,
+                    "source": intent.source,
+                })
+                set_complexity(recorder,
+                               "complex" if intent.route == IntentRoute.DAG else "simple")
+
+            # ── 阶段三：意图识别澄清发帧（fresh 与 intent-clarify-resume 共用）──
+            # 仅当 intent 已确定（非路由后 resume）且 L3 低置信给出澄清信号时触发。
+            # 计数达上限（IntentClarifyCounter 总上限 2，§6.3）→ 降级为带澄清的
+            # 尽力回答（沿用已抽 route+slots 直接路由，不再澄清）。
+            if (intent is not None and intent.needs_clarify
+                    and clarify_enabled and cfg.intent_router.clarify_enabled):
+                from omnibox_agent.services.clarify import intent_clarify_counter
+                session_id = request.clarify_session_id
+                reserved = intent_clarify_counter.try_incr(session_id)
+                if reserved is None:
+                    log.info("Intent clarify cap reached (session=%s), degrade to best-effort",
+                             session_id)
+                    intent.needs_clarify = False
+                else:
+                    event_data = build_intent_clarify_event(intent, request.query.strip())
+                    trace_event("ask.intent_clarify", phase="ask", data={
+                        "clarify_type": intent.clarify_type,
+                        "route": intent.route.value,
+                        "confidence": intent.confidence,
+                        "clarify_total": reserved["total"],
+                    })
+                    yield json.dumps({"event": "clarify", "data": event_data},
+                                    ensure_ascii=False) + "\n"
+                    set_route(recorder, "clarify")
+                    return
+
+            # --- Route（统一枚举直接分发）---
+            # 防御：route=conversation 但 needs_retrieval=True（L3 误标）时，
+            # 按复杂度回退到 ask/dag，避免纯回顾管线漏检索（§2.2 状态机）。
+            if intent is None:
+                route = "resume"
+            elif intent.route == IntentRoute.CONVERSATION and intent.needs_retrieval:
+                route = "dag" if intent.task_complexity == "multi" else "ask"
+            else:
+                route = intent.route.value
+            log.info("Route decision (stream): %s", route)
+            # Ask 追踪：路由决策（§4.1 ask.route）
+            trace_event("ask.route", phase="ask", data={"route": route})
+            set_route(recorder, route)
+
+            # ── 统一鉴权（方案 A）：路由层解析一次 account_ids，注入 ctx.input ──
+            # 下游 QA GuardStep / creative_solver / conversation
+            # 检索统一直读 ctx.input["account_ids"]，不再各自查库。除 greeting 外
+            # 所有路线都可能触发检索（ask/dag 必检索、conversation 条件检索、
+            # resume 的 dag-resume 会重跑 DAG），故统一在此解析一次。失败语义仍由
+            # 各管线自决：QA 无账号 critical 中止，DAG/conversation 软降级。
+            # guard_checked 为审计事件，经 TraceBridge 桥接进 trace（结果可观测）。
+            if route != "greeting":
+                from omnibox_agent.services.retrieval_store import get_account_ids as _get_account_ids
+                from omnibox_agent.agent.loop import run_blocking as _run_blocking
+                try:
+                    _account_ids = await _run_blocking(_get_account_ids, request.user_id or "")
+                except Exception as e:  # noqa: BLE001 —— 账号解析 best-effort，失败降级为空
+                    log.warning("Route-level account resolution failed: %r, degrade to empty", e)
+                    _account_ids = []
+                ctx.input["account_ids"] = _account_ids
+                await emit("guard_checked", phase="ask", request_id=request_id,
+                           route=route, has_accounts=bool(_account_ids),
+                           account_count=len(_account_ids))
+
+            # ── 分发（§1.1 下游接线，零改动）──
+            if intent is None:
+                from omnibox_agent.app.pipeline import stream_resume_pipeline
                 source = stream_resume_pipeline(ctx, request_input, skill_manager=skill_manager)
-            elif is_conversation_referential and not conv_need_retrieval:
-                # R10：纯回顾会话指代（不检索）→ 会话记忆单步管线
-                from omnibox_agent.agent.stream_pipeline import stream_conversation_pipeline
+            elif route == "greeting":
+                # L3 也可能判 greeting（L1 未命中的寒暄）→ 此处补跑 greeting 分支。
+                # 记忆已初始化，finally 负责 teardown，无副作用。
+                from omnibox_agent.agent.orchestration.intent_recognizer import (
+                    generate_greeting as _gen_greeting, _DEFAULT_GREETING as _DEF_GREETING,
+                )
+                greeting_task = asyncio.ensure_future(
+                    _gen_greeting(request.query.strip()))
+                try:
+                    _g = await greeting_task
+                except Exception as e:
+                    log.warning("Greeting generation (L3 route) failed: %r, default", e)
+                    _g = dict(_DEF_GREETING)
+                greeting_task = None
+                yield json.dumps({"event": "greeting", "data": {
+                    "text": _g.get("greeting", ""),
+                    "suggestions": _g.get("suggestions", []),
+                }}, ensure_ascii=False) + "\n"
+                # done event: let the client finalize and clear the thinking state.
+                # greeting has no token stream, so without done the miniprogram
+                # stays stuck on the "understanding your question" indicator.
+                yield json.dumps({"event": "done", "data": {
+                    "text": _g.get("greeting", ""),
+                    "sessionId": request.session_id,
+                }}, ensure_ascii=False) + "\n"
+                return
+            elif route == "conversation":
+                # 纯回顾会话指代（不检索）→ 会话记忆单步管线
+                from omnibox_agent.app.pipeline import stream_conversation_pipeline
                 source = stream_conversation_pipeline(ctx, request_input, skill_manager=skill_manager)
             elif route == "dag" and creative_cfg.mode != "off":
-                from omnibox_agent.agent.stream_pipeline import stream_creative_pipeline
+                from omnibox_agent.app.pipeline import stream_creative_pipeline
                 source = stream_creative_pipeline(ctx, request_input, skill_manager=skill_manager)
             else:
-                from omnibox_agent.agent.stream_pipeline import stream_qa_pipeline
+                from omnibox_agent.app.pipeline import stream_qa_pipeline
                 source = stream_qa_pipeline(ctx, request_input, skill_manager=skill_manager)
 
             async for event_line in source:
@@ -424,15 +533,20 @@ async def ask_stream(request: AskRequest, raw_request: Request):
                     except (asyncio.CancelledError, GeneratorExit, StopAsyncIteration):
                         pass
                     raise asyncio.CancelledError()
-                # done 帧追加 memory 可观测字段（§8，仅记忆启用时）
-                if memory_state:
-                    event_line = _annotate_done_memory(event_line, memory_state)
-                # 记忆持久化（含同步压缩 + 长期记忆提取）在发帧**之前**执行：
-                # 客户端收到 done 时，assistant 已落库、压缩已完成，树处于一致状态
-                # （§4.2 同步语义；MemoryManager.persist_event，§4.5）。
-                if memory:
-                    await memory.persist_event(memory_state, event_line, ai_config, request_id)
-                yield event_line
+                # 双层消息 §5b：思考全文桥接——管线在 done 组装前写入
+                # ctx.artifacts["answer_reasoning"]（四条流式管线统一），
+                # 此处随帧引用同步到 memory_state，供 persist_event 上树
+                # （entry.meta.reasoning，历史回放折叠数据源）。done 帧到达
+                # MemorySubscriber 时 act 阶段已完成，时序安全。
+                memory_state["reasoning"] = ctx.artifacts.get("answer_reasoning")
+                # 三期 4.2：发帧前经总线发布 stream_event——MemorySubscriber
+                # 注记 done 帧可观测字段 + persist_event（含同步压缩 + 长期
+                # 记忆提取）。时序与旧内联一致（§4.2 同步语义）：客户端收到
+                # done 时 assistant 已落库、压缩已完成，树处于一致状态。
+                sev = AgentEvent(type="stream_event", phase="ask",
+                                 data={"line": event_line}, request_id=request_id)
+                await _bus.publish(sev)
+                yield sev.data["line"]
 
         except asyncio.CancelledError:
             # 客户端断开 → 标记中断（仅用于追踪；连接已断，不再发送事件）
@@ -453,6 +567,28 @@ async def ask_stream(request: AskRequest, raw_request: Request):
             }}, ensure_ascii=False) + "\n"
 
         finally:
+            # 路由判定并行任务收尾：早断开 / 纯回顾丢弃结果时取消未完成任务
+            # （中止挂起的 LLM 调用，防孤儿任务空耗 token），并消费已完成
+            # 任务的异常（防 "exception was never retrieved" 告警）。
+            # 正常路径三任务均已 await 过，此处为幂等 no-op。
+            for _t in (mem_task, intent_task, greeting_task):
+                if _t is None:
+                    continue
+                if not _t.done():
+                    _t.cancel()
+                elif not _t.cancelled():
+                    try:
+                        _t.exception()
+                    except Exception:
+                        pass
+            # 三期 4.2：turn 生命周期收尾（TraceBridge 同步记录，先于记忆
+            # teardown / 追踪 finalize；断开路径下 emit 无挂起点，不与
+            # GeneratorExit 语义冲突）
+            try:
+                await emit("turn_done", phase="ask", request_id=request_id,
+                           status=final_status, error=final_error)
+            except Exception:  # noqa: BLE001 —— 生命周期收尾绝不影响主流程
+                pass
             # 记忆收尾：未完成（中断/异常）的 user 节点标记 interrupted（§4.6；§4.5 manager）
             if memory:
                 await memory.teardown(memory_state)
@@ -504,3 +640,32 @@ async def delete_session(session_id: str, user_id: str = Query(..., alias="userI
         log.warning("LT downgrade_by_session failed (best-effort): %s", e)
 
     return {"ok": bool(ok)}
+
+
+@router.get("/session/{session_id}/messages")
+async def get_session_messages(session_id: str, user_id: str = Query(..., alias="userId")):
+    """历史回放：会话树 → 双层消息 IR → convert_to_ui 投影（UI 边界转换）。
+
+    供前端会话恢复/多端同步拉取服务端权威历史（富消息渲染）：
+      GET /v1/session/{sessionId}/messages?userId={user_code}
+    - clarify 气泡：meta.options / recommendedKey / importance（气泡选项回放）
+    - assistant 回答：meta.contentIds（引用角标）/ meta.reasoning（思考折叠）
+    - ts 为树条目 created_at（墙钟时间）
+
+    归属校验经 user_id-scoped 查询（与 DELETE /session 同模式）：外部用户 /
+    无会话 / 记忆表未就绪 → 200 + 空 messages（不泄露会话存在性，树读取
+    best-effort 失败同样降级为空）。
+    """
+    from omnibox_agent.services import session_store
+    from omnibox_agent.services.message_pipeline import entries_to_ui_messages
+
+    if not session_id or not user_id:
+        return JSONResponse(status_code=400, content={"ok": False, "reason": "missing sessionId/userId"})
+    try:
+        entries = await asyncio.to_thread(
+            session_store.get_path_entries_sync, session_id, user_id)
+        messages = entries_to_ui_messages(entries)
+    except Exception as e:
+        log.warning("get_session_messages failed (best-effort): %s", e)
+        return JSONResponse(status_code=500, content={"ok": False, "reason": "read failed"})
+    return {"sessionId": session_id, "messages": messages}

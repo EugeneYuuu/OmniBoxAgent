@@ -2,7 +2,7 @@
 and dependency degradation (no time-based deadlines — not time-limited).
 
 Core components:
-  - sub_agent_solve: One sub-task execution (retrieve → gate → refine → generate → write produces)
+  - sub_agent_solve: One sub-task execution (retrieve → budget fit → generate → write produces)
   - run_variant_group: Shared retrieval for all variants → background pool
   - solve_phase: Wave-based scheduler (parallel within wave, dependency between waves)
   - needs_run: Stale detection (dep_snapshot comparison)
@@ -16,18 +16,45 @@ Key invariants:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections import Counter
 from typing import Any
 
 from omnibox_agent.core.config import get_config
 from omnibox_agent.models.note import SubTask, SubResult, SubTaskOverride
-from omnibox_agent.services.llm_service import generate
-from omnibox_agent.services.quality_gate import quality_gate, refine_docs, fit_budget
+from omnibox_agent.services.llm_service import stream_chat
+from omnibox_agent.services.quality_gate import fit_budget
 from omnibox_agent.services.filter_utils import max_pool_by_note_id
 from omnibox_agent.services.creative_planner import parse_produces_block
 
 log = logging.getLogger(__name__)
+
+
+def _solve_thinking_kwargs(cfg) -> dict:
+    """solve 思考开关：budget>0 → 预算档思考；0 → no_thinking 关思考。
+
+    2026-08-31 用户决策关思考（时延优先）；预算档保留作回滚开关。
+    """
+    budget = cfg.creative.solve_thinking_budget
+    if budget and budget > 0:
+        return {"thinking_budget": budget}
+    return {"no_thinking": True}
+
+
+async def _emit_step(reasoning_cb, phase: str, text: str) -> None:
+    """向思考流注入一条结构化步骤（reasoning_cb 为 async (phase, delta)）。
+
+    子任务级过程（task.retrieve → 完成）以独立 phase 注入 reasoning 面板，
+    前端按阶段标签累积展示；reasoning_cb 为 None（推理流关闭/eval）时 no-op，
+    零行为变更；异常只打 warning，绝不阻断主流程（对齐 trace 零侵入红线）。
+    """
+    if reasoning_cb is None:
+        return
+    try:
+        await reasoning_cb(phase, "\n" + text)
+    except Exception:
+        log.warning("_emit_step: reasoning step emit failed", exc_info=True)
 
 
 # ── Sub-agent Solve (§9.3) ──────────────────────────────────────────────
@@ -37,17 +64,21 @@ async def sub_agent_solve(
     shared_state: dict[str, Any],
     ctx: Any,
     override: SubTaskOverride | None = None,
+    *,
+    reasoning_cb=None,
 ) -> SubResult:
-    """Execute one sub-task: retrieve → gate → refine → generate → write produces.
+    """Execute one sub-task: retrieve → budget fit → generate → write produces.
 
     §9.3: Records dep_snapshot for cascade failure detection.
-    Gate context shares the parent request's global deadline clock.
+    v4.2: gate（LLM judge）+ CRAG 精炼已移除，检索相关性由 rerank 精排保证。
 
     Args:
         task: The SubTask to execute
         shared_state: Central blackboard for inter-task communication
         ctx: Parent AgentContext (shares deadline clock)
         override: Optional Re-Plan override (rewritten query or feedback)
+        reasoning_cb: async (phase, delta) -> None；LLM 思考增量走 "solve"，
+            子任务检索/完成结构化步骤走 "task"（前端思考面板展示）
 
     Returns:
         SubResult with section_text, confidence, coverage_status, sources, dep_snapshot
@@ -71,6 +102,9 @@ async def sub_agent_solve(
     # 1. Retrieve (main + media vectors)
     retrieval = await _retrieve_for_subtask(task, query, ctx)
     docs = retrieval.fused_items if retrieval else []
+    # 思考面板：子任务检索结果（task.retrieve 过程可视化）
+    await _emit_step(reasoning_cb, "task",
+                     f"▸ 检索「{query[:40]}」命中 {len(docs)} 条")
 
     # 1b. Comment vector fallback — when main+media retrieval is empty,
     # search comment vectors to find content whose comments discuss the
@@ -78,49 +112,44 @@ async def sub_agent_solve(
     # but the comments contain relevant info (e.g. a general food post
     # whose comments mention specific Shanghai dishes).
     if not docs:
-        comment_docs = await _retrieve_comments_fallback(task, query, ctx)
-        if comment_docs:
+        comment_retrieval = await _retrieve_comments_fallback(task, query, ctx)
+        if comment_retrieval.fused_items:
             log.info("sub_agent_solve[%s]: comment fallback found %d docs",
-                     task.id, len(comment_docs))
-            docs = comment_docs
-            # Build a retrieval output so the gate step can process it
-            from omnibox_agent.agent.context import RetrievalOutput
-            retrieval = RetrievalOutput(fused_items=comment_docs)
+                     task.id, len(comment_retrieval.fused_items))
+            docs = comment_retrieval.fused_items
+            # 思考面板：正文检索为空，评论向量回退命中
+            await _emit_step(reasoning_cb, "task",
+                             f"▸ 正文未命中，评论补充检索命中 {len(docs)} 条")
+            # RetrievalOutput（含 content_map）供下游 fit_budget 收口、
+            # prompt 构建与 Agent-Reach 工具循环的候选池解析
+            retrieval = comment_retrieval
 
-    # Enrich with comments — per-item, per-sub-task.
-    # This replaces the old global comment_fallback_threshold approach.
-    # The LLM in _build_section_prompt decides whether to use comment data.
-    docs = await _supplement_docs_with_comments(docs, ctx)
+    # 评论补充（评论文字预取注入）已删除：即将由 Agent ReAct 在 LLM 调用时
+    # 实时爬取收藏内容评论，不再在此预取 DB 评论。
 
-    # 2. Gate (shares parent deadline clock)
-    gate_ctx = ctx.sub(f"gate_{task.id}")
-    gate_ctx.artifacts["retrieval"] = retrieval
-    gate_ctx.input["query"] = query
+    # 2. v4.2: Gate 已移除（LLM judge 延迟收益比不划算，相关性由检索
+    #    rerank 精排保证，且 DAG 从不消费 gate 返回的 rewrite/re-retrieve
+    #    decision——fallback 链在此本就是死代码）。直接取检索结果，
+    #    保留 fit_budget 收口（见下一步）。
+    relevant = retrieval.fused_items if retrieval else []
 
+    # 3. Budget fit（v4.2: CRAG 精炼已移除，保留 token 预算收口；参数
+    #    creative_context_token_budget(15000) + top_k_complete=15 不动，
+    #    保证前 15 条完整注入、不碰 simple QA 的 context_token_budget(3000)）
     try:
-        await quality_gate(gate_ctx)
-    except Exception as e:
-        log.warning("sub_agent_solve[%s]: gate failed: %s", task.id, e)
-        gate_ctx.flags["gate_degraded"] = True
-
-    gated = gate_ctx.artifacts.get("retrieval", retrieval)
-    relevant = gated.fused_items if gated else []
-
-    # 3. Refine (>300 char docs)
-    try:
-        relevant = await refine_docs(relevant, query, gate_ctx)
-        # DAG 用独立 creative_context_token_budget（15000），配合 top_k_complete=15
-        # 保证前 15 条完整注入；不碰 simple QA 的 context_token_budget(3000)。
         budget = cfg.generation.creative_context_token_budget
         relevant = fit_budget(relevant, budget, top_k_complete=15)
     except Exception as e:
-        log.warning("sub_agent_solve[%s]: refine failed: %s", task.id, e)
+        log.warning("sub_agent_solve[%s]: fit_budget failed: %s", task.id, e)
 
     # 4. Coverage assessment (rule-based, zero LLM)
     coverage = _assess_coverage(relevant)
 
     # 5. Generate section text (if not empty)
     if coverage == "empty" or not relevant:
+        # 思考面板：子任务未检索到内容
+        await _emit_step(reasoning_cb, "task",
+                         f"⚠ 子任务 {task.id} 未检索到相关内容")
         return SubResult(
             sub_task_id=task.id,
             section_text="",
@@ -133,20 +162,61 @@ async def sub_agent_solve(
     # Build generation prompt
     # Replan tasks keep their [PRODUCES] block — output contract is unchanged
     # (Strategy 1: only the query changes, not the output structure).
-    section_prompt = _build_section_prompt(task, relevant, dep_snapshot, feedback)
-    ctx.llm_call_count += 1
+    # Agent-Reach 三期（§5.2）：暴露条件 = 子任务已命中（sources>0）——
+    # empty 任务已在上方早退（结构性边界）；未启用时 tools 为空走原纯流式。
+    from omnibox_agent.services.agent_reach_tools import (
+        agent_reach_configured, agent_reach_tool_defs)
+    reach_tools = agent_reach_tool_defs(cfg) if agent_reach_configured(cfg) else []
+
+    section_prompt = _build_section_prompt(task, relevant, dep_snapshot, feedback,
+                                           web_tools=bool(reach_tools))
+    # 流式生成 + 单子任务总时长兜底：超时保留已生成的部分文本，而不是判 empty
+    #（避免 reflect 因"半空状态"误判 sufficient 静默丢内容）。
+    # 工具循环路径在纯生成之上多若干轮模型调用 + 外部调用（轮数不硬计数，
+    # 由请求级预算封顶；免key MCP 端点单次上限 20s），90s 放宽到 150s
+    #（初始值，§0 参数口径）。
+    full_text = ""
+    partial_buf: list[str] = []   # 进行中轮次的正文增量：超时时直接取它保留部分文本
+    gen_error: Exception | None = None
+    timed_out = False
     try:
-        # Generate under the user's own API key (NOT evaluator/Zhipu);
-        # only embedding should use Zhipu. Falls back to evaluator if no key.
-        raw_output = await generate(
-            section_prompt,
-            ai_config=ctx.input.get("ai_config"),
-            temperature=0.7,
-            max_tokens=20480,  # 规范：solve 保留 thinking + max_tokens=20480（创作型章节）
-            timeout=None,  # user directive: sub-task answers are NOT time-limited
-        )
+        # 思考面板：LLM 思考增量归入 solve phase（与 task 步骤分离展示）
+        async def _llm_rcb(delta: str) -> None:
+            if reasoning_cb is not None:
+                await reasoning_cb("solve", delta)
+
+        async def _collect():
+            nonlocal full_text
+            # 思考开关（2026-08-31 用户决策关思考，时延优先；预算档保留作
+            # 回滚开关）+ 输出上限收口 4096。
+            if reach_tools:
+                full_text = await _solve_agent_reach_loop(
+                    task, section_prompt, relevant, retrieval, reach_tools,
+                    ctx, _llm_rcb, reasoning_cb, partial_buf)
+                return
+            ctx.llm_call_count += 1
+            async for token in stream_chat(
+                section_prompt,
+                temperature=0.7,
+                max_tokens=4096,
+                reasoning_cb=_llm_rcb,
+                **_solve_thinking_kwargs(cfg),
+            ):
+                full_text += token
+        await asyncio.wait_for(_collect(), timeout=150 if reach_tools else 90)
+    except asyncio.TimeoutError:
+        timed_out = True
+        if not full_text and partial_buf:
+            full_text = "".join(partial_buf)   # 工具循环超时：保留进行中轮次的部分文本
+        log.warning("sub_agent_solve[%s]: generation timed out (%ss), partial chars=%d",
+                    task.id, 150 if reach_tools else 90, len(full_text))
     except Exception as e:
+        gen_error = e
         log.warning("sub_agent_solve[%s]: generation failed: %r", task.id, e)
+
+    if gen_error is not None and not full_text:
+        await _emit_step(reasoning_cb, "task",
+                         f"⚠ 子任务 {task.id} 生成失败")
         return SubResult(
             sub_task_id=task.id,
             section_text="",
@@ -155,21 +225,39 @@ async def sub_agent_solve(
             sources=[str(d.get("content_id", "")) for d in relevant],
             dep_snapshot=dep_snapshot,
         )
+    if timed_out and not full_text:
+        # 超时且零输出：显式标记失败（不是静默 sufficient），让 reflect 正确识别
+        await _emit_step(reasoning_cb, "task",
+                         f"⚠ 子任务 {task.id} 生成超时")
+        return SubResult(
+            sub_task_id=task.id,
+            section_text="",
+            confidence="low",
+            coverage_status="empty",
+            degraded_reason="generation_timeout",
+            sources=[], dep_snapshot=dep_snapshot,
+        )
 
     # 6. Parse produces block and write to shared_state
     #    All tasks (including replan) keep their produces contract.
     #    Strategy 1: output contract unchanged — replan task produces same keys.
     #    When the task re-runs with a new query, it writes new produce values.
     #    Downstream tasks detect the stale dep and re-run automatically.
-    section_text, produces_data = parse_produces_block(raw_output, task.produces)
+    section_text, produces_data = parse_produces_block(full_text, task.produces)
+    # 超时截断可能留下未闭合的 [PRODUCES] 标记，清理残渣（闭合块已被 parse 移除）
+    if "[PRODUCES]" in section_text:
+        section_text = section_text.split("[PRODUCES]")[0].rstrip()
     for key in task.produces:
         if key in produces_data:
             shared_state[key] = produces_data[key]
             log.debug("sub_agent_solve[%s]: wrote produces %s=%s", task.id, key, produces_data[key])
 
-    # 7. Compute confidence
-    gate_degraded = gate_ctx.flags.get("gate_degraded", False)
-    confidence = "low" if gate_degraded else "normal"
+    # 7. Compute confidence（v4.2: gate 已移除，无 gate_degraded 降级源）
+    confidence = "normal"
+
+    # 思考面板：子任务完成（node.done 过程可视化）
+    await _emit_step(reasoning_cb, "task",
+                     f"✓ 子任务 {task.id} 完成（{len(section_text)} 字）")
 
     return SubResult(
         sub_task_id=task.id,
@@ -181,50 +269,271 @@ async def sub_agent_solve(
     )
 
 
-# ── Variant Group (§9.3) ────────────────────────────────────────────────
+# ── Agent-Reach 三期：solve 阶段工具循环（方案 §5.2） ────────────────────
+
+def _safe_json_loads_args(raw: str) -> dict | None:
+    """工具 arguments 安全解析：失败/非对象 → None（预校验转错误 tool message）。"""
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def _accumulate_plain_stream(
+    messages: list[dict], cfg: Any, llm_rcb, partial_buf: list[str],
+) -> str:
+    """去 tools 纯流式收尾（聚合式；增量同步进 partial_buf 供超时保留）。"""
+    partial_buf.clear()
+    async for token in stream_chat(
+        messages,
+        temperature=0.7,
+        max_tokens=4096,
+        reasoning_cb=llm_rcb,
+        **_solve_thinking_kwargs(cfg),
+    ):
+        partial_buf.append(token)
+    return "".join(partial_buf)
+
+
+async def _solve_agent_reach_loop(
+    task: SubTask,
+    section_prompt: list[dict],
+    relevant: list[dict],
+    retrieval: Any,
+    tools: list[dict],
+    ctx: Any,
+    llm_rcb,
+    reasoning_cb,
+    partial_buf: list[str],
+) -> str:
+    """§5.2：solve 阶段 Agent-Reach 工具循环（与 Act §2.7 同源，聚合返回式）。
+
+    与 Act 的差异：
+      - 无用户可见流：章节文本聚合返回（正文增量进 partial_buf，
+        超时时调用方直接取它保留部分文本）；
+      - 候选池 = 该子任务检索命中的 content_id 集合（经 ctx shim 注入
+        执行器 _retrieval_artifacts 读取位）——run_agent_reach_tool /
+        pre_validate_agent_reach_tool 零改动；
+      - 预算用 Agent-Reach 专属请求级预算（ensure_agent_reach_budget，
+        挂 ctx.artifacts["agent_reach_budget"]，跨子任务共享；原共享
+        dag_budget 默认 1 次动作，多发工具轮被直接饿死）。
+
+    铁律由执行器②段硬校验：池外 content_id / 空池直接拒绝（错误 tool
+    message 回喂）；空任务（零命中）在 step 5 前早退，结构性不进入本循环。
+    工具结果只进章节文本（带来源标注），不进 SubResult.sources/references。
+    """
+    from types import SimpleNamespace
+    from omnibox_agent.agent.context import RetrievalOutput
+    from omnibox_agent.services.llm_service import stream_chat_with_tools
+    from omnibox_agent.services.agent_reach_tools import (
+        ensure_agent_reach_budget,
+        pre_validate_agent_reach_tool, run_agent_reach_tool,
+        truncate_tool_markup_leak)
+
+    cfg = get_config()
+    # ctx shim：执行器从 ctx.artifacts["retrieval"] 读候选池
+    #（pool = fused_items 的 content_id 集合；content_map 供 original_url 解析）
+    tool_ctx = SimpleNamespace(artifacts={"retrieval": RetrievalOutput(
+        fused_items=relevant,
+        content_map=getattr(retrieval, "content_map", None) or {})})
+    budget = ensure_agent_reach_budget(ctx.artifacts)   # 请求级跨子任务共享
+    messages = list(section_prompt)
+
+    async def _sink(delta: str) -> None:
+        partial_buf.append(delta)
+
+    final_text: str | None = None
+    # 不做轮数硬计数（对齐 Pi agent-loop）：收敛由模型自主闭环（不再发
+    # tool_calls 即终章）；调用总量由请求级预算治理（预算耗尽/整轮被拒 → 停止）
+    while True:
+        partial_buf.clear()          # 轮换即弃前轮 preamble（模型将基于工具结果重写）
+        ctx.llm_call_count += 1
+        reply = await stream_chat_with_tools(
+            messages, tools,
+            token_sink=_sink,
+            temperature=0.7,
+            max_tokens=4096,
+            reasoning_cb=llm_rcb,
+            **_solve_thinking_kwargs(cfg),
+        )
+        if not reply.tool_calls:
+            # 本回合纯文本 = 最终章节（契约 §2.6：用 token_sink 不重复取 reply.text）
+            final_text = "".join(partial_buf)
+            break
+        if budget.remaining() <= 0:
+            # 预算耗尽但已发出调用：回喂 assistant + 「跳过」配对后收尾
+            #（每 tool_call_id 必有配对；融合轮知情作答，同 Act 语义）
+            messages.append({"role": "assistant", "content": reply.text or "",
+                             "tool_calls": reply.tool_calls})
+            for tc in reply.tool_calls:
+                messages.append({"role": "tool",
+                                 "tool_call_id": tc.get("id") or "",
+                                 "content": "[跳过] 请求级工具预算已耗尽，该调用未执行；"
+                                            "请基于已有信息作答"})
+            break
+
+        # 回喂 assistant 消息（wire 格式：content + tool_calls id/type/function）
+        messages.append({"role": "assistant", "content": reply.text or "",
+                         "tool_calls": reply.tool_calls})
+
+        # ── 轮内执行：预校验分割 → 批预扣 → 并行执行 → 配对回填（同 Act §2.7）──
+        tool_results: dict[int, str] = {}
+        ready: list[tuple[int, str, dict]] = []
+        for idx, tc in enumerate(reply.tool_calls):
+            fn = tc.get("function") or {}
+            name = fn.get("name") or ""
+            args = _safe_json_loads_args(fn.get("arguments") or "{}")
+            # ①参数校验 + ②铁律硬校验（零联网、零预算；拒绝 → 错误 tool message）
+            err = pre_validate_agent_reach_tool(name, args, tool_ctx)
+            if err is not None:
+                tool_results[idx] = err
+            else:
+                ready.append((idx, name, args))
+
+        n = min(len(ready), budget.remaining())
+        budget.used += n             # 批预扣（对齐 dispatch_tool_batch 口径）
+        for idx, _name, _args in ready[n:]:
+            tool_results[idx] = ("[跳过] 请求级工具预算已耗尽，该调用未执行；"
+                                 "请基于已有信息作答")
+        if n > 0:
+            await _emit_step(reasoning_cb, "task",
+                             f"▸ 子任务 {task.id} 调用工具补充外部信息（{n} 次）")
+            results = await asyncio.gather(*[
+                run_agent_reach_tool(name, args, tool_ctx)
+                for _idx, name, args in ready[:n]   # 并行（治理并发上限内）
+            ])
+            for (idx, _name, _args), r in zip(ready[:n], results):
+                tool_results[idx] = r
+
+        # 原序回填：每个 tool_call_id 必有配对（缺配对下一轮调用必 400）
+        for idx, tc in enumerate(reply.tool_calls):
+            messages.append({"role": "tool",
+                             "tool_call_id": tc.get("id") or "",
+                             "content": tool_results[idx]})
+        if not ready or n == 0:
+            break   # 全被铁律/预算拒绝 → 不空转，进强制融合轮
+
+    if final_text is None:
+        # Pi 式强制融合轮：轮数/预算用尽仍无最终章节 → 收掉 tools 在循环内
+        # 补最后一轮，让模型基于已回填的工具结果融合正文（而不是跳出循环
+        # 走外部兜底）。供应商拒绝该请求体时 fail-open 降级剥离工具轮纯答
+        #（工具结果丢失，对齐 Act 融合轮语义）。
+        partial_buf.clear()          # 轮换即弃前轮 preamble（与工具轮一致）
+        # 防融合轮把「还想调工具」以标记文本泄漏进正文（同 Act 融合轮）
+        messages = messages + [{"role": "system", "content": (
+            "工具调用阶段已结束，不能再调用任何工具。"
+            "请直接基于以上已有信息给出最终回答；"
+            "严禁输出工具调用标记（如 tool_calls、XML/DSML 标签）"
+            "或「让我搜索/查询」之类的过程性描述；"
+            "信息不足就如实说明。")}]
+        ctx.llm_call_count += 1
+        try:
+            await stream_chat_with_tools(
+                messages, None,      # 收掉 tools → 必为纯文本收敛
+                token_sink=_sink,
+                temperature=0.7,
+                max_tokens=4096,
+                reasoning_cb=llm_rcb,
+                **_solve_thinking_kwargs(cfg),
+            )
+            final_text = "".join(partial_buf)
+        except Exception as e:  # noqa: BLE001 —— fail-open 红线
+            log.warning("sub_agent_solve[%s]: synthesis round with tool history "
+                        "rejected (%r); stripping tool rounds and retrying plain",
+                        task.id, e)
+            stripped = [m for m in messages
+                        if not (m.get("role") == "tool"
+                                or (m.get("role") == "assistant"
+                                    and m.get("tool_calls")))]
+            ctx.llm_call_count += 1
+            final_text = await _accumulate_plain_stream(
+                stripped, cfg, llm_rcb, partial_buf)
+    # 融合轮泄漏兜底：聚合返回式出口统一截断工具调用标记（同 Act 语义）
+    return truncate_tool_markup_leak(final_text)
+
+
+# ── Variant Group (§9.3 / P1 §15.1) ──────────────────────────────────────
+
+def _variant_base_qu(main_query: str, ctx: Any) -> "QueryUnderstandingResult":
+    """DAG variant 召回的 base QU：perception → 统一意图 slots → 最小 QU。
+
+    base QU 提供 filters_patch 的"原范围"基准（只收紧不放宽，§15.1），
+    并继承 intent/时间窗/limit_count 等检索语义（§14：不再是最小 QU）。
+    """
+    from omnibox_agent.models.query import QueryUnderstandingResult
+
+    perception = (ctx.artifacts or {}).get("perception")
+    if isinstance(perception, QueryUnderstandingResult):
+        return perception
+    ui = (ctx.input or {}).get("_unified_intent")
+    slots = getattr(ui, "slots", None)
+    if isinstance(slots, QueryUnderstandingResult):
+        return slots
+    return QueryUnderstandingResult(
+        resolved_query=main_query or "",
+        embedding_query=main_query or "",
+    )
+
 
 async def run_variant_group(
     variants: list[SubTask],
     main_query: str,
     ctx: Any,
 ) -> list[dict]:
-    """§9.3: Execute all variant sub-tasks with shared retrieval.
+    """§15.1: variant 子任务提升到 retrieve_many 同一聚合器。
 
-    All variants + main query retrieve in parallel, results merged via
-    union RRF. Only main query goes through quality gate.
-    Gated results → background pool for Synthesize.
+    main + variants 构造 PlannedSubQuery（variant 携带子任务 filters，
+    修复 §14 空 filters 缺陷）→ retrieve_many()（未收口候选，无 rerank /
+    fit_budget）→ 去重合并进 background pool for Synthesize。
 
-    Returns:
-        Deduplicated list of retrieval result dicts (background pool).
+    红线（§15.1）：
+      - variant 数量受 QUERY_DECOMPOSITION_MAX_SUBQUERIES 约束
+        （main + variants 总数封顶，计入 §10 ticket 峰值）；
+      - user_id / account_ids 从路由层注入值透传（修复 §14 租户隔离缺口：
+        旧 shared_retrieval 的 request_input 不含 user_id，Chroma 以空
+        user_id 过滤）；
+      - variant_pool 是补充召回，不得直接当作子任务最终结论或引用来源。
     """
     if not variants:
         return []
 
-    # Collect all queries: main + variants
-    queries = [main_query] + [v.query for v in variants]
-
-    # Parallel retrieval
-    from omnibox_agent.services.qa_complex import shared_retrieval
-    merged = await shared_retrieval(
-        queries, {}, ctx.input.get("account_ids", []), ctx, None
+    from omnibox_agent.services.multi_query_retrieval import (
+        PlannedSubQuery, QueryPlan, retrieve_many, sanitize_filters_patch,
     )
 
-    # Gate on main query only
-    from omnibox_agent.agent.context import RetrievalOutput
-    gate_ctx = ctx.sub("variant_gate")
-    gate_ctx.artifacts["retrieval"] = RetrievalOutput(fused_items=merged)
-    gate_ctx.input["query"] = main_query
+    cfg = get_config()
+    max_n = max(int(cfg.query_decomposition.max_subqueries), 2)
+    account_ids = (ctx.input or {}).get("account_ids", []) or []
+    base_qu = _variant_base_qu(main_query, ctx)
 
-    try:
-        await quality_gate(gate_ctx)
-    except Exception as e:
-        log.warning("variant_group: gate failed: %s", e)
-        gate_ctx.flags["gate_degraded"] = True
+    # main（priority 0）+ variants 构造子查询，总数受 max_subqueries 封顶
+    subs = [PlannedSubQuery(id="main", query=main_query or "",
+                            priority=0, filters_patch={})]
+    for v in variants:
+        if len(subs) >= max_n:
+            log.info("run_variant_group: %d variants capped to %d pools "
+                     "(QUERY_DECOMPOSITION_MAX_SUBQUERIES)",
+                     len(variants), max_n - 1)
+            break
+        subs.append(PlannedSubQuery(
+            id=v.id or f"variant{len(subs)}",
+            query=v.query,
+            priority=len(subs),
+            filters_patch=sanitize_filters_patch(v.filters or {}, base_qu),
+        ))
 
-    gated = gate_ctx.artifacts.get("retrieval", RetrievalOutput(fused_items=merged))
-
-    # Deduplicate by note_id
-    return max_pool_by_note_id(gated.fused_items) if gated else []
+    plan = QueryPlan(original_query=main_query or "",
+                     subqueries=subs, eligible=True)
+    # request_input 原样透传（user_id / account_ids 为路由层注入值，§14 修复）
+    pool = await retrieve_many(
+        base_qu, plan, account_ids,
+        dict(ctx.input or {}),
+        cfg.retrieval,
+    )
+    log.info("run_variant_group: %d pools → %d background docs",
+             len(subs), len(pool.items))
+    return pool.items
 
 
 # ── Solve Phase (§9.3: wave-based scheduler) ────────────────────────────
@@ -235,6 +544,8 @@ async def solve_phase(
     results: dict[str, SubResult],
     ctx: Any,
     replan_overrides: dict[str, SubTaskOverride] | None = None,
+    *,
+    reasoning_cb=None,
 ) -> dict[str, SubResult]:
     """Wave-based scheduler: parallel within wave, dependency between waves.
 
@@ -252,6 +563,8 @@ async def solve_phase(
         results: Existing results (from previous rounds — supports Re-Plan)
         ctx: Parent AgentContext
         replan_overrides: Re-Plan overrides keyed by task_id
+        reasoning_cb: async (phase, delta) -> None，原样透传给每个子任务
+            （solve_phase 不消费，仅透传；None 时子任务侧零步骤注入）
 
     Returns:
         Updated results dict.
@@ -341,7 +654,8 @@ async def solve_phase(
         async def _run_limited(t: SubTask) -> SubResult:
             async with _wave_sem:
                 override = overrides.get(t.id)
-                return await sub_agent_solve(t, shared_state, ctx, override)
+                return await sub_agent_solve(t, shared_state, ctx, override,
+                                             reasoning_cb=reasoning_cb)
 
         batch = [_run_limited(t) for t in ready]
         solved = await asyncio.gather(*batch, return_exceptions=True)
@@ -435,19 +749,8 @@ async def _retrieve_for_subtask(task: SubTask, query: str, ctx: Any):
     from omnibox_agent.agent.loop import run_blocking
 
     user_id = ctx.input.get("user_id", "")
-    account_ids = ctx.input.get("account_ids", [])
-    if not account_ids:
-        guard = ctx.artifacts.get("guard", {})
-        account_ids = guard.get("account_ids", [])
-    # Mirror the QA path: fall back to the user's authorized accounts so the
-    # FULLTEXT/LIKE channels scope correctly. (The creative path runs before
-    # the QA guard step, so it must resolve accounts itself.)
-    if not account_ids and user_id:
-        try:
-            from omnibox_agent.services.retrieval_store import get_account_ids as _get_account_ids
-            account_ids = _get_account_ids(user_id)
-        except Exception as e:
-            log.debug("retrieve_for_subtask: account resolution failed: %s", e)
+    # 统一鉴权：account_ids 由路由层解析并注入 ctx.input（ask.py），此处直读。
+    account_ids = ctx.input.get("account_ids", []) or []
 
     qu = QueryUnderstandingResult(
         resolved_query=query,
@@ -455,12 +758,19 @@ async def _retrieve_for_subtask(task: SubTask, query: str, ctx: Any):
         keywords=query.split(),
     )
 
+    # 一致性（P2 §17.2 审查项 ④）：会话指代查询被路由层注入
+    # _conv_resolved_query，若不剥离，retrieve_pipeline/retrieve_candidates
+    # 会用旧消解词覆盖子任务 query——与补检路径（retrieval_loop /
+    # retrieve_many / P2 工具均已剥离）行为不一致。子任务 query 优先生效。
+    ri = {"query": query, "favorite_only": True, "user_id": user_id,
+          **({"platform": task.filters.get("platform")} if task.filters.get("platform") else {})}
+    ri.pop("_conv_resolved_query", None)
     try:
+        # 签名对齐（2026-08-30 统一模型配置重构）：retrieve_pipeline 已移除
+        # ai_config 参数（现为 qu_result/account_ids/request_input/cfg 四参），
+        # 旧五参调用（ri, {}, None）会抛 TypeError 导致每章节检索全部失败。
         output = await run_blocking(
-            retrieve_pipeline, qu, account_ids,
-            {"query": query, "favorite_only": True, "user_id": user_id,
-             **({"platform": task.filters.get("platform")} if task.filters.get("platform") else {})},
-            {}, None,
+            retrieve_pipeline, qu, account_ids, ri,
         )
         # Ask 追踪：子任务检索（§4.4 task.retrieve）
         from omnibox_agent.core.trace_recorder import trace_event
@@ -480,7 +790,7 @@ async def _retrieve_comments_fallback(
     task: SubTask,
     query: str,
     ctx: Any,
-) -> list[dict]:
+) -> Any:
     """Comment vector fallback: when main+media retrieval is empty, search
     comment vectors to find content whose comments discuss the query topic.
 
@@ -489,25 +799,18 @@ async def _retrieve_comments_fallback(
     whose comments mention specific Shanghai dishes, locations, prices).
 
     Returns:
-        List of enriched doc dicts (same shape as retrieve_pipeline output),
-        or empty list if no comment vectors match.
+        RetrievalOutput（fused_items 同 retrieve_pipeline 形态，
+        content_map 为 DB 详情）；无命中时各列表为空。
     """
+    from omnibox_agent.agent.context import RetrievalOutput
     from omnibox_agent.services.vector_search import vector_search
     from omnibox_agent.services.filter_utils import max_pool_by_note_id
     from omnibox_agent.services.retrieval_store import get_content_by_ids
     from omnibox_agent.agent.loop import run_blocking
 
     user_id = ctx.input.get("user_id", "")
-    account_ids = ctx.input.get("account_ids", [])
-    if not account_ids:
-        guard = ctx.artifacts.get("guard", {})
-        account_ids = guard.get("account_ids", [])
-    if not account_ids and user_id:
-        try:
-            from omnibox_agent.services.retrieval_store import get_account_ids as _get_account_ids
-            account_ids = _get_account_ids(user_id)
-        except Exception:
-            pass
+    # 统一鉴权：account_ids 由路由层解析并注入 ctx.input（ask.py），此处直读。
+    account_ids = ctx.input.get("account_ids", []) or []
 
     platform = task.filters.get("platform") if task.filters else None
 
@@ -523,10 +826,10 @@ async def _retrieve_comments_fallback(
         )
     except Exception as e:
         log.warning("retrieve_comments_fallback[%s]: vector_search failed: %s", task.id, e)
-        return []
+        return RetrievalOutput()
 
     if not results:
-        return []
+        return RetrievalOutput()
 
     # Deduplicate by note_id (content_id)
     results = max_pool_by_note_id(results, keep_top=20)
@@ -539,26 +842,30 @@ async def _retrieve_comments_fallback(
     # Load full content details from DB (title, summary, content)
     top_ids = [d["content_id"] for d in results if d.get("content_id")]
     if not top_ids:
-        return []
+        return RetrievalOutput()
 
     try:
         content_details = await run_blocking(get_content_by_ids, top_ids, account_ids)
     except Exception as e:
         log.warning("retrieve_comments_fallback[%s]: get_content_by_ids failed: %s", task.id, e)
         # Return results with whatever metadata we have from ChromaDB
-        return results
+        return RetrievalOutput(fused_items=results)
 
     content_map = {c["id"]: c for c in content_details}
 
     # Enrich results with summary/content text
     for item in results:
-        detail = content_map.get(item.get("content_id"))
+        _cid = item.get("content_id")
+        detail = content_map.get(_cid)
+        # str→int 回退（Chroma metadata content_id 为 str，MySQL id 为 int）
+        if detail is None and isinstance(_cid, str) and _cid.isdigit():
+            detail = content_map.get(int(_cid))
         if detail:
             summary = detail.get("summary", "") or ""
             item.setdefault("summary", summary)
             item.setdefault("content", summary)
 
-    return results
+    return RetrievalOutput(fused_items=results, content_map=content_map)
 
 
 def _assess_coverage(docs: list[dict]) -> str:
@@ -581,76 +888,10 @@ def _assess_coverage(docs: list[dict]) -> str:
     return "empty"
 
 
-async def _supplement_docs_with_comments(
-    docs: list[dict],
-    ctx: Any,
-) -> list[dict]:
-    """Per-item comment enrichment for DAG sub-tasks.
-
-    For each doc in the sub-task retrieval result, fetch its comment text
-    from the database and append as supplementary context. The sub-agent
-    LLM in _build_section_prompt decides whether to use it.
-
-    This is the correct two-phase design: comment retrieval is per-item,
-    per-sub-task, driven by the DAG task decomposition — NOT a global
-    count threshold (the old comment_fallback_threshold approach was removed).
-
-    Example: a "food_locations" sub-task retrieves 3 items; one lacks
-    location info in its summary. The LLM can find the location in the
-    attached comment text and use it.
-    """
-    if not docs:
-        return docs
-
-    # Collect content_ids
-    cids: list[int] = []
-    for d in docs:
-        cid = d.get("content_id")
-        if cid:
-            try:
-                cids.append(int(cid))
-            except (ValueError, TypeError):
-                pass
-
-    if not cids:
-        return docs
-
-    # Fetch comments from DB
-    from omnibox_agent.services.retrieval_store import get_comments_for_content_ids
-    from omnibox_agent.agent.loop import run_blocking
-
-    try:
-        comments_map = await run_blocking(get_comments_for_content_ids, cids)
-    except Exception as e:
-        log.warning("_supplement_docs_with_comments: DB query failed: %s", e)
-        return docs
-
-    if not comments_map:
-        return docs
-
-    # Append comment context to each doc
-    enriched_count = 0
-    for d in docs:
-        cid = d.get("content_id")
-        try:
-            cid_int = int(cid) if cid else 0
-        except (ValueError, TypeError):
-            continue
-
-        comment_texts = comments_map.get(cid_int, [])
-        if comment_texts:
-            # Join comments, cap at ~600 chars to avoid blowing up context
-            joined = "\n".join(comment_texts)
-            if len(joined) > 600:
-                joined = joined[:600] + "..."
-            d["comments_context"] = joined
-            enriched_count += 1
-
-    if enriched_count:
-        log.info("_supplement_docs_with_comments: enriched %d/%d docs with comments",
-                 enriched_count, len(docs))
-
-    return docs
+# ── 评论补充（评论文字预取）已删除（2026-08-30）────────────────────────────
+# 原 _supplement_docs_with_comments 在此按 sub-task 预取 DB 评论并注入
+# comments_context。即将由 Agent ReAct 在 LLM 调用时实时爬取收藏内容评论，
+# 故删除此预取路径（_build_section_prompt 中的 comments_context 渲染也已一并移除）。
 
 
 def _build_section_prompt(
@@ -658,11 +899,17 @@ def _build_section_prompt(
     docs: list[dict],
     dep_snapshot: dict[str, Any],
     feedback: str = "",
+    web_tools: bool = False,
 ) -> list[dict]:
     """Build the generation prompt for a section sub-task.
 
     §9.2: Prompt includes task constraints, dependency context, and
     asks for [PRODUCES] block if the task produces shared state.
+
+    web_tools（三期 §5.2）：本次生成挂了 Agent-Reach 工具——规则 1 放宽
+    为「检索结果 + 工具补充」，并追加外部信息规则（检索不足时主动调用并
+    采纳、普通外链出处、禁用 content://、不得冒充收藏），保证工具结果
+    被融入章节文本且带来源标注。
     """
     # Format retrieved context
     context_parts = []
@@ -688,9 +935,6 @@ def _build_section_prompt(
             f"[{i+1}] 标题: {title}{match_note}\n"
             f"内容: {body[:1800]}\n"
         )
-        comments = str(d.get("comments_context") or "").strip()
-        if comments:
-            item_text += f"评论补充（可能包含地点、价格、tips等额外信息）: {comments}\n"
         item_text += f"content_id: {cid}"
 
         context_parts.append(item_text)
@@ -725,13 +969,24 @@ def _build_section_prompt(
             f"键名: {keys_str}"
         )
 
+    # 三期 §5.2：挂工具时追加外部信息出处规则（不进 references、不冒充收藏）。
+    # 采纳规则与 QA 侧对齐：检索不足时应主动调用并采纳外部结果，不得回避。
+    web_rule = (
+        "\n8. **外部补充信息（重要）**：当检索结果不足以完整回答查询时，"
+        "应主动调用工具获取外部补充；工具返回的内容来自外部互联网，不属于用户收藏，"
+        "但其中有价值的信息必须采纳融入正文，不得以「不属于收藏」为由回避该部分内容；"
+        "采纳时以普通外链 `[文本](url)` 给出出处，严禁使用 content:// 链接、"
+        "严禁表述为\"你收藏的\"，也不要提及工具调用过程本身"
+        if web_tools else ""
+    )
+
     system_prompt = (
         f"你是一名专业的私人收藏顾问。请基于以下检索结果，直接、自然地回应用户的查询。\n"
         f"主题: {task.id}\n"
         f"查询意图: {task.query}"
         f"{constraint_str}{dep_str}{feedback_str}\n\n"
         f"要求:\n"
-        f"1. 只基于检索结果作答，不要编造未出现的信息\n"
+        f"{'1. 只基于检索结果与工具返回的补充信息作答，不要编造未出现的信息' if web_tools else '1. 只基于检索结果作答，不要编造未出现的信息'}\n"
         f"2. 面向用户说话，直接给结论与内容，不要出现\"检索情况\"\"数据限制\"\""
         f"优化建议\"\"关键词\"等过程性、诊断性表述\n"
         f"3. 只有当检索结果确实与查询完全无关时，才可简单说明\"这部分在你的收藏中暂时没有相关内容\"；"
@@ -748,6 +1003,7 @@ def _build_section_prompt(
         f"7. **Markdown 格式（重要）**：章节内容使用 Markdown 结构化输出——可用标题、"
         f"加粗、列表（`-` 或 `1.`）组织内容，让用户易于扫读。列表项中提到收藏条目时"
         f"同样使用 `[标题](content://id)` 超链接格式。"
+        f"{web_rule}"
     )
 
     return [

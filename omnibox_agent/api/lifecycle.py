@@ -52,7 +52,7 @@ def get_harness():
     global _harness
     if _harness is None:
         from omnibox_agent.agent.harness import AgentHarness
-        from omnibox_agent.agent.ask_agent import create_ask_agent
+        from omnibox_agent.app.qa.steps import create_ask_agent
         from omnibox_agent.agent.mcp_client import McpManager
         from omnibox_agent.core.config import get_config
 

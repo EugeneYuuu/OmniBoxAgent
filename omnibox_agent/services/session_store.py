@@ -365,14 +365,20 @@ def append_assistant_sync(
     parent_entry_id: str,
     meta: dict | None = None,
     request_id: str | None = None,
+    kind: str = "text",
 ) -> str | None:
-    """响应完成后追加 Assistant Entry 并完结对应 User Entry。失败返回 None。"""
+    """响应完成后追加 Assistant Entry 并完结对应 User Entry。失败返回 None。
+
+    kind：IR MessageKind（text/clarify/...），写入 meta.kind 供树重放兼容读
+    （双层消息 IR 上树，schema 零迁移——meta 为 JSON 列）。
+    """
     try:
         entry_id = f"e_{uuid.uuid4().hex}"
         _insert_entry(
             session_id=session_id, user_id=user_id, entry_id=entry_id,
             parent_id=parent_entry_id, entry_type="message", role="assistant",
-            status="complete", content=content, meta=meta, request_id=request_id,
+            status="complete", content=content,
+            meta={"kind": kind, **(meta or {})}, request_id=request_id,
         )
         _mark_user_complete(parent_entry_id, session_id=session_id, user_id=user_id)
         leaf_ok = _update_leaf(session_id, user_id, entry_id, expected_leaf=parent_entry_id)
@@ -549,7 +555,9 @@ def load_backend_history_sync(user_code: str, session_id: str) -> list[dict]:
             role = m.get("role") if m.get("role") in ("user", "assistant") else None
             content = m.get("text") or m.get("content") or ""
             if role and content.strip():
-                out.append({"role": role, "content": content})
+                # IR dict 形态（kind/meta 缺省 text，与 session_context.recent 统一）
+                out.append({"role": role, "content": content,
+                            "kind": "text", "meta": {}})
         return out
     except Exception as e:
         log.warning("load_backend_history failed (best-effort): %s", e)
@@ -563,7 +571,7 @@ def merge_history(tree_history: list | None, injected_history: list | None) -> l
 
     场景：记忆启用前产生的轮次不在树里，但前端每次请求都带最近 N 轮注入
     history——合并后补全"启用前的旧轮"，避免 Agent 失忆（生产实证，§10）。
-    返回 [{role, content, ts?}]；注入条目无 ts（QU 过滤时会丢弃，不影响作答 LLM）。
+    返回 [IR dict]（树条目原样保留 kind/meta；注入条目补缺省 kind=text）。
     """
     out: list[dict] = [dict(m) for m in (tree_history or [])]
     seen = {(m.get("role"), m.get("content")) for m in out}
@@ -571,7 +579,9 @@ def merge_history(tree_history: list | None, injected_history: list | None) -> l
         content = m.get("content") or ""
         role = m.get("role") if m.get("role") in ("user", "assistant") else "user"
         if content and (role, content) not in seen:
-            out.append({"role": role, "content": content})
+            out.append({"role": role, "content": content,
+                        "kind": m.get("kind") or "text",
+                        "meta": dict(m.get("meta") or {})})
             seen.add((role, content))
     return out
 
@@ -580,7 +590,13 @@ def build_session_context_sync(
     session_id: str, user_id: str, budget: int | None = None,
     fallback_history: list | None = None,
 ) -> dict | None:
-    """重放构建 {"summary": str|None, "recent": [{role, content}, ...]}。
+    """重放构建 {"summary": str|None, "recent": [IR dict, ...]}。
+
+    recent 为**IR dict 列表**（双层消息内富层：{role, content, kind, meta}）——
+    富 meta（clarify 选项 / reasoning / content_ids）不再丢失；LLM 侧消费方
+    （build_qa_messages / conversation / resume 管线）须经
+    message_pipeline.convert_to_llm 翻译回 wire；只读 role/content 的消费方
+    （judge / brief / suffix）向后兼容。
 
     过滤规则（§4.3，v1.1 生产实证修正）：只过滤 **interrupted** 的 user 节点
     （用户中断、问题未回答）；**pending 注入**——长耗时生成（如 DAG 可达 90s）期间
@@ -602,9 +618,17 @@ def build_session_context_sync(
                     summary = entry.content
                     recent = []  # 摘要代表之前的一切
                 elif entry.entry_type == "message":
-                    recent.append({"role": entry.role, "content": entry.content})
+                    # IR 化：kind 兼容映射（meta.kind 优先；旧 clarify → CLARIFY；
+                    # 缺省 text），meta 全量保留（重放不再丢富信息）
+                    _meta = dict(entry.meta or {})
+                    _kind = _meta.get("kind") or (
+                        "clarify" if _meta.get("type") == "clarify" else "text")
+                    recent.append({"role": entry.role, "content": entry.content,
+                                   "kind": _kind, "meta": _meta})
                 elif entry.entry_type == "branch_summary":
-                    recent.append({"role": "user", "content": f"[历史分支信息] {entry.content}"})
+                    recent.append({"role": "user",
+                                   "content": f"[历史分支信息] {entry.content}",
+                                   "kind": "branch_summary", "meta": {}})
         # 合并前端注入 history（补全树缺失的旧轮；去重，树优先）
         if fallback_history:
             recent = merge_history(recent, fallback_history)
@@ -968,9 +992,10 @@ async def append_user(session_id, user_id, content, meta=None, request_id=None, 
                                meta=meta, request_id=request_id, parent_id=parent_id)
 
 
-async def append_assistant(session_id, user_id, content, parent_entry_id, meta=None, request_id=None) -> str | None:
+async def append_assistant(session_id, user_id, content, parent_entry_id, meta=None,
+                           request_id=None, kind="text") -> str | None:
     return await _write_locked(session_id, append_assistant_sync, session_id, user_id, content,
-                               parent_entry_id, meta=meta, request_id=request_id)
+                               parent_entry_id, meta=meta, request_id=request_id, kind=kind)
 
 
 async def mark_interrupted(session_id, user_id, entry_id) -> bool | None:

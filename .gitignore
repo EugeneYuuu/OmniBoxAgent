@@ -11,6 +11,9 @@ website/
 trace_fallabck/
 fix_deepseek_config.sql
 docs/
+.qoder/
+scripts/
+tests/
 
 # ---------- 隐私 / 敏感配置文件 ----------
 # 含真实 token（如 MODELSCOPE_TOKEN），勿提交；

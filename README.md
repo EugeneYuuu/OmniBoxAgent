@@ -206,8 +206,8 @@ curl http://localhost:8100/health
 
 | event | data | 说明 |
 |---|---|---|
-| `meta` | `requestId, route, clarifySupported` | 首帧，回传请求 ID |
-| `thinking` | `phase, message` | 阶段进度（parsing/checking/retrieving/filtering/reasoning/generating/planning/solving/reflecting…） |
+| `meta` | `requestId, clarifySupported` | 首帧，回传请求 ID（路由判定已后移并行，不再携带 route） |
+| `thinking` | `phase, message` | 阶段进度（routing/parsing/checking/retrieving/filtering/reasoning/generating/planning/solving/reflecting…） |
 | `references` | `items[]` | 召回条目（标题/封面/平台/作者/链接） |
 | `token` | `delta` | 逐 token 增量 |
 | `clarify` | `question, options, importance, recommendedKey, context` | 澄清追问 |

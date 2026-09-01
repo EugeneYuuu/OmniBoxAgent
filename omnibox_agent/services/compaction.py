@@ -30,7 +30,7 @@ _MAX_SUMMARY_INPUT_CHARS = 20000
 
 # 收藏助手六段式摘要指令（设计 §7：重点追踪引用条目）
 _SUMMARY_SYSTEM_PROMPT = (
-    "你是 OmniHub Ask 的会话记忆压缩器。把给定的对话历史压缩为结构化摘要，"
+    "你是 用户收藏内容知识库智能助手 的会话记忆压缩器。把给定的对话历史压缩为结构化摘要，"
     "供后续轮次恢复上下文。\n"
     "输出六段式摘要：\n"
     "1. 【用户目标】用户正在做的事 / 总目标\n"
@@ -161,16 +161,15 @@ def split_lt_candidates(raw: str) -> tuple[str, list[dict]]:
     return summary, candidates
 
 
-# ---- 摘要生成（用户自己的 API Key） ----
+# ---- 摘要生成（平台统一模型） ----
 
 async def llm_generate_summary(
     to_compact: list[Any],
     previous_summary: str | None,
-    ai_config: dict | None,
     max_summary_tokens: int = 1200,
     lt_enabled: bool = False,
 ) -> str:
-    """用用户的 API Key 生成六段式结构化摘要。无 key → RuntimeError（调用方跳过压缩）。
+    """生成六段式结构化摘要（平台统一模型）。
 
     lt_enabled=True 时（仅长期记忆启用用户，按用户门控传入，§11.2）：摘要 prompt
     末尾追加"长期记忆候选"指令——同一次 LLM 调用两件事；输出含候选 JSON 块，
@@ -178,9 +177,6 @@ async def llm_generate_summary(
     默认 False = 现状：prompt 与摘要输出逐字节不变（红线）。
     """
     from omnibox_agent.services.llm_langchain import _call_llm
-
-    if not ai_config or not ai_config.get("apiKey"):
-        raise RuntimeError("compaction requires user api key")
 
     # 输入预算保护：压缩区超长时从旧到新截断（旧历史可被摘要替代）
     parts: list[str] = []
@@ -209,7 +205,6 @@ async def llm_generate_summary(
     ]
     content = await _call_llm(
         messages,
-        ai_config=ai_config,
         temperature=0.3,
         max_tokens=max_summary_tokens,
         no_thinking=True,
@@ -308,7 +303,6 @@ def _apply_compaction(
 async def run_compaction(
     session_id: str,
     user_id: str,
-    ai_config: dict | None = None,
     model_name: str | None = None,
     lt_enabled: bool = False,
 ) -> list[dict]:
@@ -317,9 +311,9 @@ async def run_compaction(
     设计（v1.1 生产实证修正）：由 done 持久化钩子在发 done 帧**之前**
     `await` 调用——压缩完成后树才进入一致状态，后续请求看到的必然是压缩后视图。
     best-effort：异常只记日志；触发压缩的回合流结束会延迟一次摘要 LLM 调用
-    （仅超阈值时；无用户 key 直接跳过）。
+    （仅超阈值时）。
 
-    model_name：用户模型名（ai_config.modelName），用于按模型窗口计算触发阈值；
+    model_name：生成模型名（平台统一模型），用于按模型窗口计算触发阈值；
     缺省时按 default_window_tokens 计算。
 
     lt_enabled（§11.2）：仅长期记忆启用用户传 True（persist_event 按用户门控）；
@@ -329,9 +323,6 @@ async def run_compaction(
     """
     cfg = get_config().memory
     if not cfg.enabled:
-        return []
-    if not ai_config or not ai_config.get("apiKey"):
-        log.warning("compaction skipped: no user api key (session=%s)", session_id)
         return []
     try:
         async with session_store.per_session_lock(session_id):
@@ -350,9 +341,9 @@ async def run_compaction(
             to_compact = entries[:cut_point]
             previous_summary = find_last_compaction(entries)
 
-            # 2. LLM 生成摘要（异步；用户 key，政策红线）；lt 顺带候选（§11.2）
+            # 2. LLM 生成摘要（平台统一模型）；lt 顺带候选（§11.2）
             raw = await llm_generate_summary(
-                to_compact, previous_summary, ai_config,
+                to_compact, previous_summary,
                 max_summary_tokens=cfg.max_summary_tokens,
                 lt_enabled=lt_enabled,
             )

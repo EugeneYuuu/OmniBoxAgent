@@ -1,7 +1,7 @@
 """Pipeline primitives: PipelineStep, exceptions, thread-pool helpers.
 
 AgentLoop（手写顺序驱动）已删除，QA 编排改由 LangGraph 子图
-（agent.graph_qa.run_qa_graph）接管。本模块仅保留 PipelineStep 基类、
+（app/qa/graph.run_qa_graph）接管。本模块仅保留 PipelineStep 基类、
 异常类型和 run_blocking 线程池辅助函数。
 """
 
@@ -92,6 +92,17 @@ def shutdown_ask_executor() -> None:
         _ask_executor.shutdown(wait=False)
         _ask_executor = None
         _ask_tickets = None
+
+
+def ask_executor_tickets_available() -> int:
+    """当前可用 ticket 数（P2 §17.1 批大小 ≤ ticket 余量的拦截依据）。
+
+    读 BoundedSemaphore 内部计数：瞬时近似值（并发下有竞差），仅作批次
+    准入的余量估计，不承担精确记账。
+    """
+    if _ask_tickets is None:
+        _get_ask_executor()
+    return int(getattr(_ask_tickets, "_value", 0) or 0)
 
 
 async def run_blocking(fn: Any, *args: Any, **kwargs: Any) -> Any:

@@ -161,7 +161,7 @@ def resolve_topic_anchor(query: str, recent_msgs: list[dict]) -> dict:
 
 # ── Planner (§9.2) ──────────────────────────────────────────────────────
 
-async def plan(query: str, ctx: Any = None) -> PlanOutput:
+async def plan(query: str, ctx: Any = None, *, reasoning_cb=None) -> PlanOutput:
     """LLM-based task decomposition for creative queries.
 
     §9.2: Planner reads the user query and outputs SubTasks with:
@@ -233,7 +233,7 @@ async def plan(query: str, ctx: Any = None) -> PlanOutput:
         if ctx is not None:
             skills = ctx.artifacts.get("skills")
             if skills is not None and getattr(skills, "instructions", ""):
-                from omnibox_agent.agent.graph_skill import build_skill_instructions
+                from omnibox_agent.services.skill_service import build_skill_instructions
                 messages[0]["content"] += build_skill_instructions(
                     skills.instructions, "【技能指令-规划阶段】")
     except Exception as e:
@@ -269,19 +269,15 @@ async def plan(query: str, ctx: Any = None) -> PlanOutput:
     try:
         if ctx:
             ctx.llm_call_count += 1
-        # Use the user's own API key (NOT the evaluator/Zhipu config) for
-        # planning — only embedding should use Zhipu. Missing user key raises
-        # in _call_llm (per the user directive, never the system key).
-        ai_config = ctx.input.get("ai_config") if ctx else None
         raw = await generate(
-            messages, ai_config=ai_config,
-            temperature=0.3, max_tokens=2048, timeout=None,
-            # Planner 是纯结构化 JSON 拆解任务：关闭 thinking（no_thinking=True
-            # → disable_thinking 注入 thinking={"type":"disabled"}）。推理模型
-            # （如 deepseek-v4-flash）在 thinking 模式下 content 可能为空
-            # （输出全进 reasoning_content 或被 max_tokens 占满），导致 plan
+            messages,
+            temperature=0.3, max_tokens=2048,
+            # Planner 是纯结构化 JSON 拆解任务：关思考（no_thinking →
+            # apply_thinking 注入 disabled）。思考模式下 content 可能为空
+            #（输出全进 reasoning_content 或被 max_tokens 占满），导致 plan
             # 解析失败整体降级 QA。结构化输出不需要思考，直接关掉最稳。
             no_thinking=True,
+            reasoning_cb=reasoning_cb,
         )
         return _parse_plan(raw, plan_query, anchored_topic=anchored_topic)
     except Exception as e:
@@ -320,8 +316,9 @@ def _build_planner_prompt(ignored_history: bool = False) -> str:
         "维度词而未出现任何新的主题名词时，才把历史中的该主题补全进子任务 query"
         "（写成「会话主题 + 当前维度词」），严禁照抄省略了主题的原始查询。"
         "若当前查询已明确说出自己的主题名词，则忽略历史主题，不要强加。\n"
-        "1. section间默认独立,只在真正需要上游数据时才用requires/produces建立依赖。"
-        "内容生成类章节不需要互相依赖\n"
+        "1. section间必须完全独立:每个section自己检索、自己生成,禁止任何section写"
+        "requires(一律输出空数组[]),不得依赖其他任务的produces。路线/顺序/总结等"
+        "衍生内容由该section自己检索生成,或交最终合成阶段处理\n"
         "2. retrieval_variant不应有requires(它不生成内容)\n"
         "3. 子任务数2-5个,section至少2个才值得走创作型\n"
         "4. 【最重要·集合论】用户查询是一个集合(全集),每个子任务都是该集合内的"
@@ -433,6 +430,15 @@ def _parse_plan(raw: str, original_query: str,
                     data={"reason": "no valid tasks parsed", "raw": raw[:300]})
         return PlanOutput(valid=False, error="no valid tasks parsed")
 
+    # 根因修复（生产事故 218s）：section 强制独立，剥除跨任务依赖。
+    # 跨 section 的 requires/produces 在个人收藏攻略场景无必要（prompt 规则1 已要求
+    # 独立），且上游未产出键时下游会被 degrade(missing_dependency) → 串行波次 +
+    # 多轮重跑（walking_route 依赖未满足）。剥除后每个 section 并行独立检索+生成。
+    # produces 保留（无 requires 时为死键，不改变子代理 [PRODUCES] 输出契约）。
+    for _t in tasks:
+        if _t.type == "section":
+            _t.requires = []
+
     # Programmatic guard: ensure at least one task has a broad query
     # that preserves the original query's core keywords.
     tasks = _ensure_broad_search_task(tasks, original_query,
@@ -526,8 +532,18 @@ def _ensure_broad_search_task(
         if is_broad(t):
             continue
         # Narrowed to a subset — rewrite into the superset, keeping any
-        # legitimate dimension words found in the original query.
+        # legitimate dimension words found in the original query, PLUS the
+        # query's own distinguishing dimension terms（如 内容主题/类型/风格/偏好/
+        # 趋势——不在 dimension_words 预置表里也保留）。否则多个 section 会被全
+        # 改写成同一 core（实测：3 节 query 全变"具体分析影视收藏"），检索同一
+        # 批内容、生成互相重叠，白耗生成时间。
         dims = [w for w in dimension_words if w in t.query]
+        for _w in t.query.split():
+            if (len(_w) >= 2 and _w not in core_words
+                    and core.find(_w) < 0 and _w not in dims):
+                dims.append(_w)
+            if len(dims) >= 4:
+                break
         new_query = core if not dims else f"{core} {' '.join(dims)}"
         log.info(
             "Planner: rewrote task %s query %r → %r (subset-narrowed, "

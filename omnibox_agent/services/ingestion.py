@@ -10,7 +10,7 @@ Concurrency safety (v4.0 P1-4 fix):
   All three write paths share the same per-note lock:
     1. Ingestion sync path (ingest_note)
     2. Background video worker (video_enrichment_worker)
-    3. Query-time on-demand re-parse (quality_gate fallback)
+    3. Query-time on-demand re-parse（v4.2 起该 fallback 已随 Gate 门控移除）
   The lock wraps the full load→mark→collect→store cycle in reindex_note.
   Expensive operations (summary LLM) happen OUTSIDE the lock.
 """
@@ -35,8 +35,6 @@ from omnibox_agent.models.note import (
 )
 from omnibox_agent.services.note_lock import get_note_lock
 from omnibox_agent.services.mcp_wrapper import mcp_limited_call
-from omnibox_agent.services.llm_service import summarize_if_long
-from omnibox_agent.services.ai_config_store import get_user_ai_config
 from omnibox_agent.services import chroma_store
 from omnibox_agent.services.embedding_service import embed_text, embed_texts
 
@@ -100,6 +98,18 @@ def _build_metadata(note: NoteRecord, vec_type: str) -> dict:
         "parsed": _all_media_parsed(note),
         "index_version": get_config().ingestion.index_version,
     }
+
+
+def _bump_vector_version(user_id: str = "") -> None:
+    """向量写入提交成功后递增向量版本（P2 §19：完整检索缓存失效）。
+
+    带属主递增：只失效该用户的缓存（防缓存雪崩，§19 语义不变）。
+    """
+    try:
+        from omnibox_agent.services.retrieval_cache import bump_vector_version
+        bump_vector_version(user_id or None)
+    except Exception:  # noqa: BLE001 —— 版本递增 best-effort，不阻断摄入
+        pass
 
 
 def _parse_collected_ts(collected_at: str) -> int:
@@ -212,15 +222,18 @@ async def store_vectors(note: NoteRecord, media_text: str) -> None:
                 )
         if ids:
             chroma_store.upsert_vectors(ids, embs, metas, docs)
+            _bump_vector_version(note.user_id)
     else:
         # Partial batch failure — upsert individually, warn on failed embeddings
         failed_count = 0
+        upserted = 0
         for i, spec in enumerate(vector_specs):
             emb = embeddings[i] if i < len(embeddings) else None
             if emb:
                 chroma_store.upsert_vectors(
                     [spec["id"]], [emb], [spec["meta"]], [spec["text"]]
                 )
+                upserted += 1
             else:
                 failed_count += 1
                 log.warning(
@@ -228,6 +241,8 @@ async def store_vectors(note: NoteRecord, media_text: str) -> None:
                     "vector not upserted",
                     spec["id"], i, len(vector_specs),
                 )
+        if upserted:
+            _bump_vector_version(note.user_id)
         if failed_count:
             log.warning(
                 "store_vectors: note=%s, %d/%d embeddings failed",
@@ -308,9 +323,7 @@ def _default_note_loader(note_id: str) -> NoteRecord | None:
 
 # ── Image parsing ───────────────────────────────────────────────────────
 
-async def parse_one_image(
-    img: ImageRef, anchor: str, ai_config: dict | None = None
-) -> str | None:
+async def parse_one_image(img: ImageRef, anchor: str) -> str | None:
     """Parse a single image via vision-mcp-server + summarize if long.
 
     v4.1 Section 3.1:
@@ -326,8 +339,6 @@ async def parse_one_image(
     Args:
         img: ImageRef with URL and note context
         anchor: Note title (semantic anchor for summary)
-        ai_config: Owner's AI config (modelName/baseUrl/apiKey) so the summary
-            runs under the note owner's key, not the evaluator/Zhipu default.
 
     Returns:
         Summary text (or raw text if short), or None on failure
@@ -340,7 +351,7 @@ async def parse_one_image(
         )
         if raw and not raw.startswith("["):
             img.mark_parsed(raw)
-            summary = await summarize_if_long(raw, anchor, ai_config=ai_config)
+            summary = await summarize_if_long(raw, anchor)
             return summary
 
         # MCP returned an error (likely IMAGE_DOWNLOAD_FAILED 403)
@@ -362,7 +373,7 @@ async def parse_one_image(
             return None
 
         img.mark_parsed(raw2)
-        summary = await summarize_if_long(raw2, anchor, ai_config=ai_config)
+        summary = await summarize_if_long(raw2, anchor)
         return summary
     except Exception as e:
         log.warning("parse_one_image failed for %s: %s", img.url, e)
@@ -432,15 +443,11 @@ async def ingest_note(note: NoteRecord) -> dict[str, Any]:
     """
     log.info("Ingesting note %s: %d images, %d videos", note.id, len(note.images), len(note.videos))
 
-    # Resolve the note owner's AI config ONCE so image/video summarization
-    # runs under the user's own key (only embedding uses Zhipu).
-    owner_cfg = get_user_ai_config(note.user_id) if note.user_id else None
-
     # 1. Parse images concurrently (dedup by CDN hash first)
     deduped_images = dedupe_by_cdn_hash(note.images)
     if deduped_images:
         results = await asyncio.gather(*[
-            parse_one_image(img, note.title, ai_config=owner_cfg) for img in deduped_images
+            parse_one_image(img, note.title) for img in deduped_images
         ])
         image_media = [r for r in results if r]
     else:
@@ -552,18 +559,9 @@ async def parse_and_reindex(
     if not all_images:
         return 0
 
-    # Resolve each note owner's AI config so image summarization uses their
-    # own key (only embedding uses Zhipu). Bounded by max_images (~6).
-    notes_by_id = {n.id: n for n in notes}
-    owner_cfgs: dict[str, dict | None] = {}
-    for img in all_images:
-        note = notes_by_id.get(img.note_id)
-        if note and note.user_id and img.note_id not in owner_cfgs:
-            owner_cfgs[img.note_id] = get_user_ai_config(note.user_id)
-
     # Parse concurrently
     results = await asyncio.gather(*[
-        parse_one_image(img, img.note_id, ai_config=owner_cfgs.get(img.note_id))
+        parse_one_image(img, img.note_id)
         for img in all_images
     ])
 
@@ -578,3 +576,40 @@ async def parse_and_reindex(
         await reindex_note(note_id, summaries)
 
     return sum(1 for r in results if r)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# 摘要压缩（二期 3.1 模型层纯化：自 services/llm_langchain.py 迁入，
+# 函数体逐字保留——ingestion 语义归 ingestion 职责）。
+# ═══════════════════════════════════════════════════════════════════════
+
+async def summarize_if_long(text: str, anchor: str) -> str:
+    """Compress text for retrieval indexing if it exceeds SUMMARY_BUDGET.
+
+    On failure, fall back to truncation — never block ingestion.
+    """
+    cfg = get_config()
+    budget = cfg.ingestion.summary_budget
+
+    if len(text) <= budget:
+        return text
+
+    try:
+        from omnibox_agent.services.llm_langchain import _call_llm
+        messages = [
+            {"role": "system", "content": (
+                "你是一个检索索引压缩器。压缩以下内容用于检索索引。"
+                "保留: 名称/品牌/数值/位置/时间等关键实体信息, "
+                "关键事实与数字, "
+                "与笔记主题相关的细节。去掉: 语气词/重复描述/无关闲聊。"
+                f"笔记标题(语义锚点): {anchor}")},
+            {"role": "user", "content": text},
+        ]
+        result = await _call_llm(
+            messages, temperature=0.1, max_tokens=budget * 2,
+            no_thinking=True,
+        )
+        return result.strip()
+    except Exception as e:
+        log.warning("Summary LLM failed, falling back to truncation: %r", e)
+        return text[:budget * 2]  # Truncation fallback — never block ingestion

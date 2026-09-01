@@ -22,14 +22,14 @@ import re
 from typing import Any
 
 from omnibox_agent.agent.loop import ExecutorBusyError, run_blocking
-from omnibox_agent.core.config import MemoryConfig
+from omnibox_agent.core.config import MemoryConfig, get_config
 from omnibox_agent.services import compaction, session_store
 
 log = logging.getLogger(__name__)
 
-# 轻量提取 prompt（§11.2：未达压缩阈值时每 N 轮一次，用户自己的 Key）
+# 轻量提取 prompt（§11.2：未达压缩阈值时每 N 轮一次，平台统一模型）
 _LT_LIGHT_EXTRACT_PROMPT = (
-    "你是 OmniHub Ask 的长期记忆提取器。从给定的对话历史中提取值得跨会话记住的"
+    "你是 用户收藏内容知识库智能助手 的长期记忆提取器。从给定的对话历史中提取值得跨会话记住的"
     "用户偏好、个人事实、重要事件。\n"
     "只输出一个 JSON 数组（无其他文本），元素格式：\n"
     '[{"mem_type": "preference|fact|episodic", "content": "一句话记忆", "importance": 0.5}]\n'
@@ -40,9 +40,9 @@ _LT_LIGHT_EXTRACT_PROMPT = (
 # 轻量提取输入保护
 _LT_LIGHT_MAX_CHARS = 12000
 
-# profile_json LLM 提炼 prompt（§11.3 / §10.1 结构；用户自己的 Key，压缩顺带触发）
+# profile_json LLM 提炼 prompt（§11.3 / §10.1 结构；平台统一模型，压缩顺带触发）
 _LT_PROFILE_PROMPT = (
-    "你是 OmniHub Ask 的用户画像提炼器。基于给定的统计画像与已知偏好，输出用户画像 JSON"
+    "你是 用户收藏内容知识库智能助手 的用户画像提炼器。基于给定的统计画像与已知偏好，输出用户画像 JSON"
     "（只输出 JSON，无其他文本），结构：\n"
     '{"library": {"scale": "N+", "top_platforms": ["bilibili"], "top_topics": ["数码"]}, '
     '"content_taste": {"prefers": ["深度长文"], "avoids": ["短视频碎片"]}, '
@@ -202,8 +202,7 @@ class MemoryManager:
 
     # ============== 请求级 facade(平移自 ask.py) ==============
 
-    async def setup_request(self, request_input: dict,
-                            ai_config: dict | None, request_id: str) -> dict:
+    async def setup_request(self, request_input: dict, request_id: str) -> dict:
         """请求开始的记忆初始化：append user + 会话上下文 + QU 历史源切换 + LT recall。
 
         返回 memory_state(空 dict 表示本请求不启用记忆)。
@@ -233,7 +232,7 @@ class MemoryManager:
         # ---- 0) LT recall（先于会话上下文，§12.1 顺序约束）----
         if lt_on:
             try:
-                lt = await self.recall(request_input, ai_config)
+                lt = await self.recall(request_input)
                 memory_state["long_term"] = lt
                 request_input["long_term"] = lt  # 与 session_context 同模式挂 request_input
             except Exception as e:
@@ -250,7 +249,7 @@ class MemoryManager:
 
         memory_state["sid"] = sid
         try:
-            model_name = (ai_config or {}).get("modelName")
+            model_name = get_config().default_llm.model
             # 预算按 recall 实际注入扣减（§12.3：无产出时与会话记忆现状一致）
             lt = memory_state.get("long_term") or {}
             budget = cfg.context_budget_for(model_name,
@@ -338,7 +337,7 @@ class MemoryManager:
             return memory_state
 
     async def persist_event(self, memory_state: dict, event_line: str,
-                            ai_config: dict | None, request_id: str) -> None:
+                            request_id: str) -> None:
         """流式事件持久化钩子(done → assistant + 同步压缩;clarify → 澄清上树)。
 
         —— 实现整体平移自 ask.py _persist_ask_event(含 run_compaction 调用)。
@@ -365,9 +364,15 @@ class MemoryManager:
                 tree_rid = memory_state.get("tree_request_id") or request_id
                 if etype == "done":
                     text = data.get("text") or ""
+                    # 双层消息 §5b：IR 上树——entry.meta 携带思考全文（回放
+                    # 折叠数据源；ask.py 流循环自 ctx.artifacts 桥接而来）
+                    meta = {"content_ids": _extract_content_ids(text)}
+                    reasoning = memory_state.get("reasoning")
+                    if reasoning:
+                        meta["reasoning"] = reasoning
                     await session_store.append_assistant(
                         sid, uid, text, ueid,
-                        meta={"content_ids": _extract_content_ids(text)},
+                        meta=meta,
                         request_id=tree_rid,
                     )
                     memory_state["done_persisted"] = True
@@ -376,14 +381,15 @@ class MemoryManager:
                     lt_on = await self.cfg.is_enabled_for_lt(uid)
                     candidates = await compaction.run_compaction(
                         sid, uid,
-                        ai_config=ai_config,
-                        model_name=(ai_config or {}).get("modelName"),
+                        model_name=get_config().default_llm.model,
                         lt_enabled=lt_on,
                     )
                 elif etype == "clarify":
                     question = data.get("question")
                     if question:
                         # 澄清提问上树（Q + 澄清提问 视为完整问答对；resume 的回答轮挂到该节点，§4.5）
+                        # kind="clarify"：IR MessageKind（树重放/回放 API 按
+                        # kind 分派 UI 渲染；旧数据经 meta.type=clarify 兼容映射）
                         await session_store.append_assistant(
                             sid, uid, question, ueid,
                             meta={"type": "clarify",
@@ -391,6 +397,7 @@ class MemoryManager:
                                   "importance": data.get("importance"),
                                   "recommended_key": data.get("recommendedKey")},
                             request_id=tree_rid,
+                            kind="clarify",
                         )
                         memory_state["clarified"] = True
             except Exception as e:
@@ -401,7 +408,7 @@ class MemoryManager:
             uid = memory_state.get("uid")
             if etype == "done" and uid and await self.cfg.is_enabled_for_lt(uid):
                 sid = memory_state.get("sid")
-                await self._after_done_lt(uid, sid, ai_config, candidates)
+                await self._after_done_lt(uid, sid, candidates)
         except Exception as e:
             log.warning("persist_event LT branch failed (best-effort): %s", e)
 
@@ -422,7 +429,7 @@ class MemoryManager:
 
     # ============== 长期记忆：读路径 recall（§12） ==============
 
-    async def recall(self, request_input: dict, ai_config: dict | None) -> dict:
+    async def recall(self, request_input: dict) -> dict:
         """三层召回，返回 {"profile_text", "memory_text", "qu_prior", "rrf_boost", "tokens"}。
 
         任一层失败返回空片段(best-effort,与会话记忆同语义)。
@@ -562,7 +569,7 @@ class MemoryManager:
     async def _recall_l3(self, uid: str, query: str) -> tuple[str, list[str]]:
         """L3：query embedding → Chroma top-5(score≥0.55) → importance×recency 重排取 top-3。
 
-        embedding 走服务端通道（与摄取管线同路径，不违反用户 Key 政策，§12.1）；
+        embedding 走服务端通道（与摄取管线同路径，§12.1）；
         asyncio.wait_for 超时即放弃等待（底层线程最多再跑满自身超时，有界泄漏，可接受）。
         """
         if not query:
@@ -721,7 +728,6 @@ class MemoryManager:
         return None
 
     async def _after_done_lt(self, uid: str, sid: str | None,
-                             ai_config: dict | None,
                              candidates: list[dict]) -> None:
         """done 帧后的长期记忆落库（§11.2）。
 
@@ -734,9 +740,9 @@ class MemoryManager:
         if candidates:
             await self._write_candidates(uid, sid, candidates)
             # §11.3：stats 平台分布 top3 变动时，压缩顺带刷新 LLM 版 profile_json
-            # （方法内部有门控：无 Key / 无统计底座 / top3 未变 → 跳过，零常态成本）
+            #（方法内部有门控：无统计底座 / top3 未变 → 跳过，零常态成本）
             try:
-                await self._maybe_refresh_llm_profile(uid, ai_config)
+                await self._maybe_refresh_llm_profile(uid)
             except Exception as e:
                 log.warning("LLM profile refresh failed (best-effort): %s", e)
             return
@@ -747,7 +753,7 @@ class MemoryManager:
             return
         if count >= self.cfg.lt_extract_interval:
             try:
-                new_cands = await self._light_extract(uid, sid, ai_config)
+                new_cands = await self._light_extract(uid, sid)
                 await self._write_candidates(uid, sid, new_cands,
                                              source="light_extract")
             finally:
@@ -795,11 +801,8 @@ class MemoryManager:
             except Exception as e:
                 log.warning("write candidate failed (best-effort): %s", e)
 
-    async def _light_extract(self, uid: str, sid: str | None,
-                             ai_config: dict | None) -> list[dict]:
-        """每 N 轮轻量提取（用户自己的 Key，政策红线；无 Key 跳过，§11.2）。"""
-        if not ai_config or not ai_config.get("apiKey"):
-            return []
+    async def _light_extract(self, uid: str, sid: str | None) -> list[dict]:
+        """每 N 轮轻量提取（平台统一模型，§11.2）。"""
         if not sid:
             return []  # LT-only 无树历史可读（数据源在会话树）
         history = await session_store.get_qu_history(sid, uid, hours=self.cfg.qu_history_hours)
@@ -821,7 +824,6 @@ class MemoryManager:
             raw = await _call_llm(
                 [{"role": "system", "content": _LT_LIGHT_EXTRACT_PROMPT},
                  {"role": "user", "content": "\n".join(parts)}],
-                ai_config=ai_config,
                 temperature=0.2,
                 max_tokens=800,
                 no_thinking=True,
@@ -850,18 +852,14 @@ class MemoryManager:
                     })
         return out
 
-    async def _maybe_refresh_llm_profile(self, uid: str,
-                                         ai_config: dict | None) -> None:
+    async def _maybe_refresh_llm_profile(self, uid: str) -> None:
         """profile_json LLM 提炼（§11.3）：压缩顺带触发，stats top_platforms 变化门控。
 
-        门控（三关，零常态 LLM 成本）：
-          1. 无用户 Key（政策红线：提炼必须用用户自己的 Key）→ 跳过
-          2. 无统计底座（stats_json.top_platforms 为空）→ 无提炼意义
-          3. top_platforms 与现有 profile_json.library.top_platforms 一致 → 未变化不触发
+        门控（零常态 LLM 成本）：
+          1. 无统计底座（stats_json.top_platforms 为空）→ 无提炼意义
+          2. top_platforms 与现有 profile_json.library.top_platforms 一致 → 未变化不触发
         输出按 §10.1 结构写回 profile_json（best-effort，失败不影响主流程）。
         """
-        if not ai_config or not ai_config.get("apiKey"):
-            return
         from omnibox_agent.services import long_term_store
 
         row = await run_blocking(long_term_store.get_profile_sync, uid)
@@ -893,7 +891,6 @@ class MemoryManager:
             raw = await _call_llm(
                 [{"role": "system", "content": _LT_PROFILE_PROMPT},
                  {"role": "user", "content": "\n".join(input_lines)}],
-                ai_config=ai_config,
                 temperature=0.3,
                 max_tokens=900,
                 no_thinking=True,

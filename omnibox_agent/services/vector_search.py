@@ -57,6 +57,7 @@ def vector_search(
     filters: dict | None = None,
     max_pool: bool = True,
     vec_types: list[str] | None = None,
+    query_emb: list[float] | None = None,
 ) -> list[dict]:
     """Vector-based search with metadata filtering.
 
@@ -77,6 +78,9 @@ def vector_search(
         max_pool: If True, query selected vec_types and max-pool by note_id.
         vec_types: Explicit list of vec_type values to query (e.g. ["main", "media"]).
                    When None, all types are queried (main + media + comments).
+        query_emb: Pre-computed query embedding. 调用方在同 query 多通道检索
+                   时传入，避免重复调用 embedding API（一次几百 ms）；
+                   None 时内部现算（既有调用方零改动）。
 
     Returns:
         List of dicts: {content_id, score, metadata..., vec_type}
@@ -84,8 +88,8 @@ def vector_search(
         callers can separate primary (main/media) from supplementary
         (comments) matches after the shared pass.
     """
-    # Generate query embedding
-    query_emb = embed_text(query)
+    # Generate query embedding（优先复用调用方已算好的向量）
+    query_emb = query_emb or embed_text(query)
     if not query_emb:
         log.warning("Query embedding failed, vector search unavailable")
         return []

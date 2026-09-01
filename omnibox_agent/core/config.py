@@ -41,14 +41,22 @@ class EmbeddingConfig:
 
 
 @dataclass
-class QUConfig:
-    """Query Understanding configuration.
+class DefaultLLMConfig:
+    """平台统一 LLM 配置（全系统唯一模型入口）。
 
-    No timeout — QU is not time-limited (user directive).
+    所有模型调用（意图识别、作答、DAG、记忆、摄取等）默认走此配置；
+    仅平台内部特例（意图 L2 小模型、技能选择器）可用独立端点覆盖。
+    api_key 为空 = 未配置，LLM 调用直接报错。
     """
-    base_url: str = "https://open.bigmodel.cn/api/paas/v4"
-    model: str = "glm-4-flash"
     api_key: str = ""
+    base_url: str = "https://api.siliconflow.cn/v1"
+    model: str = "deepseek-ai/DeepSeek-V4-Flash"
+    # Pi 式瞬态重试（对齐 PiAgent retryAssistantCall：瞬态错误分类 +
+    # 指数退避有界重试；配额/鉴权类确定性错误立即失败）。仅作用于
+    # stream_chat_with_tools（Agent-Reach 工具循环），且只在尚未向用户
+    # 推过任何文本/思考时才重试（防重复输出）。
+    transient_max_retries: int = 2
+    transient_base_delay_ms: int = 1000
 
 
 @dataclass
@@ -119,9 +127,6 @@ class RetrievalConfig:
     rerank_max_retries: int = 1
     tag_boost_factor: float = 0.15
     freshness_lambda: float = 0.01
-    # Comment enrichment is now per-item, per-sub-task inside the DAG
-    # creative solver — NOT a global threshold fallback. See creative_solver.py
-    # for _supplement_docs_with_comments().
 
 
 @dataclass
@@ -158,7 +163,7 @@ class IngestionConfig:
     """v4.1 Layer 0 ingestion pipeline configuration."""
     summary_budget: int = 300            # 摘要长度预算(字), 超 300 字才调 LLM 摘要
     mcp_daily_budget: int = 2000         # 每日 MCP 调用上限, 超限熔断转排队
-    max_concurrent_mcp: int = 3          # MCP 并发限流(semaphore)
+    max_concurrent_mcp: int = 0          # MCP 并发上限；0=不限制（对齐 Pi agent-loop）
     video_poll_interval: float = 2.0     # 后台轮询间隔(秒), 任务无超时, 轮询至成功/失败
     video_max_consecutive_errors: int = 8  # 视频任务连续异常上限, 超过则放弃该任务
     index_version: str = "v4"            # 索引格式版本, 格式/模型变更时递增触发全库重建
@@ -191,24 +196,24 @@ class CreativeConfig:
     absolute_max_rounds: int = 10        # 轮数天花板
     convergence_patience: int = 2        # 连续 N 轮无改善则止损
     rerun_cap: int = 2                   # 单任务最大执行次数(含 stale 重跑)
-
-
-@dataclass
-class EvalConfig:
-    """v4.1 evaluator LLM configuration."""
-    model: str = "glm-4-flash"           # 门控/精炼/Reflect 批量判定用的评估器模型
-    base_url: str = "https://open.bigmodel.cn/api/paas/v4"
-    api_key: str = ""                    # 留空则回退到 QU_API_KEY
+    # solve 写章节的思考预算（token）：>0 = 预算档思考；0 = 关思考
+    #（creative_solver 按此切换 thinking_budget / no_thinking）。
+    # 沿革：真实案例实测思考是素材不足场景最便宜的内联防编造护栏，曾定档
+    # 1024→512；2026-08-31 用户决策直接关思考（时延优先，防编造改由
+    # prompt 规则与外部采纳规则承担），保留 >0 档位作回滚开关。
+    solve_thinking_budget: int = 0
 
 
 @dataclass
 class GenerationConfig:
     """v4.1 Layer 3 generation configuration."""
     context_token_budget: int = 3000     # 检索内容注入上限（bounded 查询）
-    synthesize_token_budget: int = 15000  # 合成输入上限
+    synthesize_token_budget: int = 12000  # 合成输入上限
+    # 合成输出上限（no_thinking 后无需为思考预留；6144 ≈ 万汉字级长文够用）
+    synthesize_max_tokens: int = 6144
     # DAG sub-agent 单 section 详情注入上限（独立于 simple QA 的 context_token_budget，
     # 避免调大公共值波及 simple QA；配合 fit_budget top_k_complete 保前 N 条完整）
-    creative_context_token_budget: int = 15000
+    creative_context_token_budget: int = 12000
     # Wider budget used for unbounded aggregation / summary queries so the
     # whole主题范畴 actually reaches the LLM after the gate.
     unbounded_context_token_budget: int = 12000
@@ -296,8 +301,6 @@ class ClarifyConfig:
     max_per_phase_qa: int = 3             # Simple: 单节点最多 3
     max_per_phase_dag: int = 2            # DAG: plan/reflect/synthesize 各点最多2
     confidence_threshold: float = 0.6
-    # LLM 判定使用的模型规格（复用 complexity_classifier 同规格）
-    judge_model: str = "glm-4-flash"
     judge_max_tokens: int = 1024
     # Reflect 强制澄清（v3）：replan 多轮仍有 poor/conflicts 时，规则先行强制触发
     # —— 绕过 confidence 门控，LLM 只负责措辞；两层计数上限（total/phase）仍然生效
@@ -321,10 +324,10 @@ class ClarifyConfig:
 # 模型上下文窗口映射（保守值；未命中用 MemoryConfig.default_window_tokens）。
 # 用户自带模型窗口各异，Compaction 触发与上下文预算按此映射，避免小窗口模型溢出。
 MODEL_WINDOWS: dict[str, int] = {
-    "glm-4-flash": 	128000,
     "glm-5": 128000,
     "deepseek-v4-flash": 384000,
     "deepseek-v4-pro": 384000,
+    "deepseek-ai/DeepSeek-V4-Flash": 384000,  # SiliconFlow 格式（统一兜底模型）
 }
 
 
@@ -406,11 +409,127 @@ class MemoryConfig:
 
 
 @dataclass
+class IntentRouterConfig:
+    """统一意图识别器 L2 小模型层（阶段二 · 上级联 L2，技术方案 §4.2 / §12.3）。
+
+    - enabled    : L2 级联总开关（灰度 / 事故熔断；false = 直接走 L3，等价于
+                   阶段一纯 L1+L3 行为，零回归风险）。
+    - model_name / base_url / api_key：L2 **系统 key** 客户端。复用 rerank 的
+                   SiliconFlow key 作默认，但强制走独立客户端（不复用
+                   query_understanding._call_qu_api 的硬用户-key 断言）。
+    - l2_accept  : L2 接受阈值（§5.4 占位 0.85；§5.6 实证测定回填）。
+                   L2 conf ≥ 此值 → 直接路由（合并 L2 route + L1 slots）；
+                   否则下放 L3 完整抽取。
+    - l3_accept  : L3 裁决阈值（§5.4 占位 0.70），L3 conf < 此值且模型产出澄清信号
+                    （comment / candidates）时走澄清闭环（阶段三）。
+    - clarify_enabled：意图识别澄清闭环总开关（阶段三 · 灰度用）。
+                    false → L3 低置信也直接路由（不澄清），等价于阶段二行为。
+    """
+
+    enabled: bool = True
+    model_name: str = "Qwen/Qwen3.5-4B"
+    base_url: str = "https://api.siliconflow.cn/v1"
+    api_key: str = ""
+    l2_accept: float = 0.85
+    l3_accept: float = 0.70
+    clarify_enabled: bool = True
+
+
+@dataclass
+class ReasoningConfig:
+    """模型思考流推送（二期 3.6 reasoning 事件）。"""
+
+    stream_enabled: bool = True     # 总开关：false 时不挂回调，零事件零开销
+    flush_ms: int = 200             # 合帧节流：时间窗
+    flush_chars: int = 64           # 合帧节流：字符数
+    max_chars: int = 8192           # 单次调用思考总量上限，超出截断置 truncated
+
+
+@dataclass
+class RetrievalLoopConfig:
+    """P0 有界迭代检索循环调优参数（RAG-Agent三阶段升级方案 §7）。
+
+    不设启停开关：检索循环实现后即为默认行为，回滚通过代码回滚完成（§2.5）。
+    """
+
+    max_additional_searches: int = 1        # QA / DAG 单请求补检次数上限
+    resume_max_additional_searches: int = 1  # resume 场景补检上限（§8.2）
+    max_results_per_search: int = 5         # 单次补检并入合并池的候选条数上限
+    decision_max_tokens: int = 512          # 决策 LLM max_tokens
+    per_search_deadline_s: int = 15         # 单轮（决策+检索）超时
+    total_deadline_s: int = 30              # 整个循环超时
+    candidate_floor: int = 3                # 质量门：去重后非评论候选数下限（§6）
+    similarity_floor: float = 0.30          # 质量门：头部非评论候选向量相似度下限（§6）
+    finalize_max_items: int = 50            # 收口截断上限，约束 SQL 详情行数（§4）
+
+
+@dataclass
+class QueryDecompositionConfig:
+    """P1 多查询召回调优参数（RAG-Agent三阶段升级方案 §16）。
+
+    多路召回计划由调用方构造（DAG variant / P2 批次），不设前置
+    "是否分解"判定调用，也不设启停开关（§2.5）。
+    """
+
+    max_subqueries: int = 3               # 并行召回池上限（含 DAG variant 池，§15.1）
+
+
+@dataclass
+class RetrievalToolsConfig:
+    """P2 受控工具集调优参数（RAG-Agent三阶段升级方案 §17–§19）。
+
+    不设启停开关：工具集实现后即为默认行为，回滚通过代码回滚完成（§2.5）。
+    """
+
+    request_budget_max: int = 3          # 单请求工具动作上限（RequestToolBudget，§17.1）
+    governance_max_concurrent: int = 0   # 共享治理实例并发上限；0=不限制（对齐 Pi agent-loop）
+    governance_daily_budget: int = 2000   # 共享治理实例日预算
+    topic_boost_factor: float = 1.05     # 话题检索记忆排序微调系数（§19，软信号）
+    cache_ttl_s: float = 3600.0          # 检索缓存 TTL（与 rerank 分数缓存同口径，§19）
+    cache_max_entries: int = 256          # 检索缓存 key 上限
+
+
+@dataclass
+class AgentReachConfig:
+    """Agent-Reach 外部能力工具接入配置（Agent-Reach工具接入技术方案 §2.3）。
+
+    无独立 enabled 开关——启用与否由「配置是否存在」决定：
+      - mode="http" 且 base_url 非空 → Agent-Reach 网关（3 能力全支持）
+      - mode="exa" 且 api_key 非空   → 直连 Exa（仅 search，零网关）
+      - mode="cli"                   → 本机直连平台 CLI（无网关）：
+        bili-cli（详情/搜索）；search/fetch 走 Exa——有 api_key
+        走官方 REST，无 key 走 Exa 官方 MCP 免key端点（全功能零 key 可用）
+      - 其余（mode 空/未知/凭据缺）  → 未启用，Act 不挂 tools，零行为变化
+
+    一切数值参数均为初始值，上线后经 ask_trace + journalctl 观测，
+    用真实案例多组对照修订（方案 §0 参数口径）。
+    """
+
+    mode: str = ""                       # "" | "http" | "exa" | "cli"
+    base_url: str = ""                   # mode=http：Agent-Reach 网关（POST {base}/v1/{action}）
+    api_key: str = ""                    # Exa API key：mode=exa 必需；mode=cli 可选
+    #                                    （有走官方 REST，无走免key MCP 端点）
+    bili_bin: str = "bili"               # mode=cli：bili-cli 可执行（PATH 名或绝对路径）
+    timeout_s: float = 8.0               # 单次外部调用超时（http 走 httpx.Timeout；
+    #                                      cli 子进程超时在 client 内转 RuntimeError）
+    max_results: int = 5                 # search 默认返回条数（上限 10）
+    result_max_chars: int = 400          # 单条结果注入字符上限
+    max_total_chars: int = 2000          # 单次工具调用注入总字符上限
+    governance_max_concurrent: int = 0   # 独立治理实例并发上限；0=不限制（对齐 Pi agent-loop）
+    governance_daily_budget: int = 200   # 独立治理实例日预算（外部计费 + 平台频率保护）
+    request_budget: int = 8              # 作答工具循环专属请求级预算（与检索工具预算
+    #                                      分离：实测单请求最坏 7 fetch + 1 amap，
+    #                                      成本兜底在治理日预算 200）
+    amap_key: str = ""                   # 高德 Web服务 key：非空即挂 agent_reach_amap
+    #                                    （POI 位置搜索，与 mode 正交，无免key通道）
+
+
+@dataclass
 class Config:
     mysql: MySQLConfig = field(default_factory=MySQLConfig)
     chroma: ChromaConfig = field(default_factory=ChromaConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
-    qu: QUConfig = field(default_factory=QUConfig)
+    default_llm: DefaultLLMConfig = field(default_factory=DefaultLLMConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
     sync: SyncConfig = field(default_factory=SyncConfig)
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
@@ -423,11 +542,16 @@ class Config:
     ingestion: IngestionConfig = field(default_factory=IngestionConfig)
     gate: GateConfig = field(default_factory=GateConfig)
     creative: CreativeConfig = field(default_factory=CreativeConfig)
-    evaluator: EvalConfig = field(default_factory=EvalConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     clarify: ClarifyConfig = field(default_factory=ClarifyConfig)
     skills: SkillConfig = field(default_factory=SkillConfig)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    reasoning: "ReasoningConfig" = field(default_factory=lambda: ReasoningConfig())
+    retrieval_loop: "RetrievalLoopConfig" = field(default_factory=lambda: RetrievalLoopConfig())
+    query_decomposition: "QueryDecompositionConfig" = field(default_factory=lambda: QueryDecompositionConfig())
+    retrieval_tools: "RetrievalToolsConfig" = field(default_factory=lambda: RetrievalToolsConfig())
+    intent_router: "IntentRouterConfig" = field(default_factory=IntentRouterConfig)
+    agent_reach: "AgentReachConfig" = field(default_factory=lambda: AgentReachConfig())
 
 
 def load_config() -> Config:
@@ -453,10 +577,12 @@ def load_config() -> Config:
             dimension=int(os.getenv("EMBEDDING_DIMENSION", "2048")),
             api_key=os.getenv("EMBEDDING_API_KEY", ""),
         ),
-        qu=QUConfig(
-            base_url=os.getenv("QU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4"),
-            model=os.getenv("QU_MODEL", "glm-4-flash"),
-            api_key=os.getenv("QU_API_KEY", ""),
+        default_llm=DefaultLLMConfig(
+            api_key=os.getenv("DEFAULT_LLM_API_KEY", ""),
+            base_url=os.getenv("DEFAULT_LLM_BASE_URL", "https://api.siliconflow.cn/v1"),
+            model=os.getenv("DEFAULT_LLM_MODEL", "deepseek-ai/DeepSeek-V4-Flash"),
+            transient_max_retries=int(os.getenv("DEFAULT_LLM_TRANSIENT_MAX_RETRIES", "2")),
+            transient_base_delay_ms=int(os.getenv("DEFAULT_LLM_TRANSIENT_BASE_DELAY_MS", "1000")),
         ),
         agent=AgentConfig(
             host=os.getenv("AGENT_HOST", "0.0.0.0"),
@@ -540,7 +666,7 @@ def load_config() -> Config:
         ingestion=IngestionConfig(
             summary_budget=int(os.getenv("INGESTION_SUMMARY_BUDGET", "300")),
             mcp_daily_budget=int(os.getenv("MCP_DAILY_BUDGET", "2000")),
-            max_concurrent_mcp=int(os.getenv("MAX_CONCURRENT_MCP", "3")),
+            max_concurrent_mcp=int(os.getenv("MAX_CONCURRENT_MCP", "0")),
             video_poll_interval=float(os.getenv("VIDEO_POLL_INTERVAL", "2")),
             video_max_consecutive_errors=int(os.getenv("VIDEO_MAX_CONSECUTIVE_ERRORS", "8")),
             index_version=os.getenv("INDEX_VERSION", "v4"),
@@ -559,15 +685,12 @@ def load_config() -> Config:
             absolute_max_rounds=int(os.getenv("ABSOLUTE_MAX_ROUNDS", "10")),
             convergence_patience=int(os.getenv("CONVERGENCE_PATIENCE", "2")),
             rerun_cap=int(os.getenv("RERUN_CAP", "2")),
-        ),
-        evaluator=EvalConfig(
-            model=os.getenv("EVALUATOR_MODEL", os.getenv("QU_MODEL", "glm-4-flash")),
-            base_url=os.getenv("EVALUATOR_BASE_URL", os.getenv("QU_BASE_URL", "https://open.bigmodel.cn/api/paas/v4")),
-            api_key=os.getenv("EVALUATOR_API_KEY", os.getenv("QU_API_KEY", "")),
+            solve_thinking_budget=int(os.getenv("CREATIVE_SOLVE_THINKING_BUDGET", "0")),
         ),
         generation=GenerationConfig(
             context_token_budget=int(os.getenv("CONTEXT_TOKEN_BUDGET", "3000")),
             synthesize_token_budget=int(os.getenv("SYNTHESIZE_TOKEN_BUDGET", "15000")),
+            synthesize_max_tokens=int(os.getenv("SYNTHESIZE_MAX_TOKENS", "6144")),
             creative_context_token_budget=int(os.getenv("CREATIVE_CONTEXT_TOKEN_BUDGET", "15000")),
             unbounded_context_token_budget=int(os.getenv("UNBOUNDED_CONTEXT_TOKEN_BUDGET", "12000")),
         ),
@@ -578,7 +701,6 @@ def load_config() -> Config:
             max_per_phase_qa=int(os.getenv("CLARIFY_MAX_PER_PHASE_QA", "3")),
             max_per_phase_dag=int(os.getenv("CLARIFY_MAX_PER_PHASE_DAG", "2")),
             confidence_threshold=float(os.getenv("CLARIFY_CONFIDENCE_THRESHOLD", "0.6")),
-            judge_model=os.getenv("CLARIFY_JUDGE_MODEL", "glm-4-flash"),
             judge_max_tokens=int(os.getenv("CLARIFY_JUDGE_MAX_TOKENS", "1024")),
         ),
         memory=MemoryConfig(
@@ -597,6 +719,58 @@ def load_config() -> Config:
             long_term_reserve=int(os.getenv("MEMORY_LONG_TERM_RESERVE", "800")),
             lt_extract_interval=int(os.getenv("MEMORY_LT_EXTRACT_INTERVAL", "5")),
             lt_batch_users=int(os.getenv("MEMORY_LT_BATCH_USERS", "100")),
+        ),
+        reasoning=ReasoningConfig(
+            stream_enabled=os.getenv("REASONING_STREAM_ENABLED", "true").lower() == "true",
+            flush_ms=int(os.getenv("REASONING_FLUSH_MS", "200")),
+            flush_chars=int(os.getenv("REASONING_FLUSH_CHARS", "64")),
+            max_chars=int(os.getenv("REASONING_MAX_CHARS", "8192")),
+        ),
+        retrieval_loop=RetrievalLoopConfig(
+            max_additional_searches=int(os.getenv("RETRIEVAL_LOOP_MAX_ADDITIONAL_SEARCHES", "1")),
+            resume_max_additional_searches=int(os.getenv("RETRIEVAL_LOOP_RESUME_MAX_ADDITIONAL_SEARCHES", "1")),
+            max_results_per_search=int(os.getenv("RETRIEVAL_LOOP_MAX_RESULTS_PER_SEARCH", "5")),
+            decision_max_tokens=int(os.getenv("RETRIEVAL_LOOP_DECISION_MAX_TOKENS", "512")),
+            per_search_deadline_s=int(os.getenv("RETRIEVAL_LOOP_PER_SEARCH_DEADLINE_S", "15")),
+            total_deadline_s=int(os.getenv("RETRIEVAL_LOOP_TOTAL_DEADLINE_S", "30")),
+            candidate_floor=int(os.getenv("RETRIEVAL_LOOP_CANDIDATE_FLOOR", "3")),
+            similarity_floor=_parse_float_env(os.getenv("RETRIEVAL_LOOP_SIMILARITY_FLOOR"), 0.30),
+            finalize_max_items=int(os.getenv("RETRIEVAL_LOOP_FINALIZE_MAX_ITEMS", "50")),
+        ),
+        query_decomposition=QueryDecompositionConfig(
+            max_subqueries=int(os.getenv("QUERY_DECOMPOSITION_MAX_SUBQUERIES", "3")),
+        ),
+        retrieval_tools=RetrievalToolsConfig(
+            request_budget_max=int(os.getenv("RETRIEVAL_TOOLS_REQUEST_BUDGET_MAX", "3")),
+            governance_max_concurrent=int(os.getenv("RETRIEVAL_TOOLS_GOVERNANCE_MAX_CONCURRENT", "0")),
+            governance_daily_budget=int(os.getenv("RETRIEVAL_TOOLS_GOVERNANCE_DAILY_BUDGET", "2000")),
+            topic_boost_factor=_parse_float_env(os.getenv("RETRIEVAL_TOOLS_TOPIC_BOOST_FACTOR"), 1.05),
+            cache_ttl_s=_parse_float_env(os.getenv("RETRIEVAL_TOOLS_CACHE_TTL_S"), 3600.0),
+            cache_max_entries=int(os.getenv("RETRIEVAL_TOOLS_CACHE_MAX_ENTRIES", "256")),
+        ),
+        intent_router=IntentRouterConfig(
+            enabled=os.getenv("INTENT_L2_ENABLED", "true").lower() == "true",
+            model_name=os.getenv("INTENT_SMALL_MODEL_NAME", "Qwen/Qwen3.5-4B"),
+            base_url=os.getenv("INTENT_SMALL_MODEL_BASE_URL", "https://api.siliconflow.cn/v1"),
+            # L2 走系统 key：默认复制自 rerank 的 SILICONFLOW_API_KEY（反馈 #5）。
+            api_key=os.getenv("INTENT_SMALL_MODEL_API_KEY") or os.getenv("SILICONFLOW_API_KEY", ""),
+            l2_accept=_parse_float_env(os.getenv("INTENT_L2_ACCEPT"), 0.85),
+            l3_accept=_parse_float_env(os.getenv("INTENT_L3_ACCEPT"), 0.70),
+            clarify_enabled=os.getenv("INTENT_CLARIFY_ENABLED", "true").lower() == "true",
+        ),
+        agent_reach=AgentReachConfig(
+            mode=os.getenv("AGENT_REACH_MODE", "").strip(),
+            base_url=os.getenv("AGENT_REACH_BASE_URL", "").strip(),
+            api_key=os.getenv("AGENT_REACH_API_KEY", "").strip(),
+            bili_bin=os.getenv("AGENT_REACH_BILI_BIN", "bili").strip() or "bili",
+            timeout_s=_parse_float_env(os.getenv("AGENT_REACH_TIMEOUT_S"), 8.0),
+            max_results=int(os.getenv("AGENT_REACH_MAX_RESULTS", "5")),
+            result_max_chars=int(os.getenv("AGENT_REACH_RESULT_MAX_CHARS", "400")),
+            max_total_chars=int(os.getenv("AGENT_REACH_MAX_TOTAL_CHARS", "2000")),
+            governance_max_concurrent=int(os.getenv("AGENT_REACH_GOVERNANCE_MAX_CONCURRENT", "0")),
+            governance_daily_budget=int(os.getenv("AGENT_REACH_GOVERNANCE_DAILY_BUDGET", "200")),
+            request_budget=int(os.getenv("AGENT_REACH_REQUEST_BUDGET", "8")),
+            amap_key=os.getenv("AGENT_REACH_AMAP_KEY", "").strip(),
         ),
     )
 
@@ -648,6 +822,19 @@ def _parse_list_env(raw: str) -> list[str]:
     if raw.strip() == "*":
         return ["*"]
     return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _parse_float_env(raw: str | None, default: float) -> float:
+    """Parse a float env var with a safe default (bad value → default)."""
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except (ValueError, TypeError):
+        import logging
+        logging.getLogger(__name__).warning(
+            "Invalid float env value %r, using default %s", raw, default)
+        return default
 
 
 # Singleton

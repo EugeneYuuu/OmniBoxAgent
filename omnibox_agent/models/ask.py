@@ -27,9 +27,6 @@ class AskRequest(BaseModel):
     # AiController 生成（req_ + 32hex）并经 body 透传；Agent 校验失败或缺省时自生成。
     request_id: str | None = Field(None, alias="requestId")
 
-    # User AI config (passed through from OmniHub_server)
-    ai_config: dict | None = Field(None, alias="aiConfig")
-
     # ── Ask 中间澄清（Clarify）契约（docs/clarify-mid-ask-design.md） ──
     # 用户回答澄清时，后端复用 /ask/stream 发起 resume，携带以下字段：
     clarify_session_id: str | None = Field(None, alias="clarifySessionId")

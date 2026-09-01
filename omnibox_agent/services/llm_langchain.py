@@ -1,38 +1,57 @@
-"""LangChain-backed LLM layer (migration unit one).
+"""LLM 适配边界。
 
-Replaces the手写 httpx calls in llm_service.py with LangChain's ChatOpenAI,
-while preserving every business constraint:
+传输在 services/llm_transport.py（统一入口 + 事件协议 + 翻译器）。本模块
+保持业务函数签名（generate / stream_chat / _call_llm / call_with_tools）
+与异常语义（R2：翻译器 ERROR 事件在此转回异常，调用方 except 链不变）。
 
-  - per-user API Key isolation  (new model per call, NO module-level singleton)
-  - no read/write timeout        (connect 10s fast-fail only)
-  - DeepSeek thinking disable    (QA calls via no_thinking)
-  - Zhipu JWT auth               (ZhipuAuth httpx handler, per-request signing)
-  - Ask tracing                  (incr_llm() before every real LLM call)
+端点口径：所有调用默认走平台统一配置（cfg.default_llm）；ai_config 仅作
+平台级覆盖入口（意图 L2 小模型 / 技能选择器等系统配置），不再承载用户
+自有 key。未配置统一 key 时抛 RuntimeError（兜底关闭）。
 
-Functions mirror the llm_service.py signatures so callers can swap imports.
+其余约束：
+  - connect 10s fast-fail、无读写超时（R6，见 llm_transport）
+  - max_retries=0（P3，SDK 层）；瞬态错误的有界重试在边界层做——
+    stream_chat_with_tools 内置 Pi 式瞬态重试（分类 + 指数退避，
+    仅未向用户推过任何内容时生效），见该函数契约
+  - 思考开关统一经 apply_thinking（ThinkingLevel + 思考预算）
+  - Ask 追踪（incr_llm 于每次真实 LLM 调用）
+
+reasoning：thinking 增量经 reasoning_cb 外推（async (str) -> None），
+None 时零行为变更；no_thinking 调用模型无思考输出，自然零回调。
 """
 
 from __future__ import annotations
 
-import json
+import asyncio
 import logging
+import re
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator
+from typing import Any, AsyncIterator, Callable
 
-import httpx
-
-from langchain_core.messages import (
-    AIMessage,
-    HumanMessage,
-    SystemMessage,
-    ToolMessage,
-)
-from langchain_openai import ChatOpenAI
-
-from omnibox_agent.core.auth import resolve_auth_token
 from omnibox_agent.core.config import get_config
+from omnibox_agent.core.llm_types import (
+    LLMEvent,
+    LLMEventType,
+    ThinkingLevel,
+)
+from omnibox_agent.services.llm_transport import (
+    ModelEndpoint,
+    StreamOptions,
+    endpoint_from_config,
+    stream_completion,
+)
 
 log = logging.getLogger(__name__)
+
+# reasoning 回调：async (delta: str) -> None；同步可调用（返回值被忽略）亦可
+ReasoningCallback = Callable[[str], Any]
+
+
+async def _notify(cb: ReasoningCallback, delta: str) -> None:
+    """推 reasoning 增量：async cb 直接 await；同步 cb（如 list.append）直接调用。"""
+    result = cb(delta)
+    if result is not None and hasattr(result, "__await__"):
+        await result
 
 
 @dataclass
@@ -40,139 +59,55 @@ class LLMReply:
     """Structured LLM response with optional tool calls."""
     text: str = ""
     tool_calls: list[dict] = field(default_factory=list)
+    # tool_calls 元素：{"id", "name", "arguments"(JSON 字符串)}
 
 
-# ── Zhipu JWT auth handler ──────────────────────────────────────────────
+class ToolRejectError(Exception):
+    """模型拒绝 tools/tool_choice（400/422）。
 
-class ZhipuAuth(httpx.Auth):
-    """httpx auth handler: 对智谱请求实时签 JWT。
-
-    ChatOpenAI 底层用 openai SDK，默认把 api_key 作为 `Authorization:
-    Bearer <api_key>` 发送。智谱要求的是 `Bearer <jwt>`。通过注入自定义
-    `httpx.AsyncClient` + `httpx.Auth`，在每次发请求前用现有
-    resolve_auth_token 把 `id.secret` 现场签成 JWT 替换 header。
-
-    非智谱（base_url 不含 bigmodel.cn）走标准 Bearer，零侵入。
+    call_with_tools(on_reject="raise") 时抛出，调用方捕获后降级。
     """
 
-    def __init__(self, api_key: str, base_url: str):
-        self._api_key = api_key
-        self._is_zhipu = "bigmodel.cn" in (base_url or "") and "." in api_key
-
-    def auth_flow(self, request: httpx.Request) -> httpx.Request:
-        if self._is_zhipu:
-            jwt = resolve_auth_token(self._api_key, "bigmodel.cn")
-            request.headers["Authorization"] = f"Bearer {jwt}"
-        yield request
+    def __init__(self, status_code: int, message: str = ""):
+        super().__init__(f"model rejected tools (status={status_code}): {message}")
+        self.status_code = status_code
 
 
-# ── Model builder ───────────────────────────────────────────────────────
+# ── Pi 式瞬态错误分类（对齐 PiAgent ai/utils/retry.ts） ────────────────
+# 可重试 = 供应商/网络瞬态故障（限流、5xx、连接/超时、流中断）；
+# 确定性错误（配额/计费/鉴权/参数）立即失败，重试只会白等。
 
-def _build_model(
-    ai_config: dict | None,
-    *,
-    temperature: float = 0.7,
-    max_tokens: int = 4096,
-    streaming: bool = False,
-    no_thinking: bool = False,
-    response_format: dict | None = None,
-) -> ChatOpenAI:
-    """按 per-user ai_config 构建 ChatOpenAI 实例（每次新实例，禁止单例）。"""
-    cfg = get_config()
-    base_url = (ai_config or {}).get("baseUrl") or cfg.qu.base_url
-    model = (ai_config or {}).get("modelName") or cfg.qu.model
-    api_key = (ai_config or {}).get("apiKey")
-    if not api_key:
-        raise RuntimeError("用户没有提供 API Key，无法完成任务")
+# 配额/计费类文案（含 429 包装的账号限额）——对齐 Pi NON_RETRYABLE 模式
+_NON_RETRYABLE_MSG = re.compile(
+    r"insufficient[_ ]quota|out of budget|quota exceeded|billing|"
+    r"usage limit|余额不足|配额不足|欠费|账户.{0,4}限额",
+    re.IGNORECASE)
 
-    # DeepSeek: reasoner 无法禁用 thinking → 降级为 deepseek-chat
-    if no_thinking and "reasoner" in (model or "").lower():
-        model = "deepseek-chat"
-
-    # 智谱 JWT：把 `id.secret` 现场签成 JWT 直接作为 api_key 传给 ChatOpenAI。
-    # 每次调用都新建实例（resolve_auth_token 有 1h 缓存，JWT 每次都是新鲜的），
-    # openai SDK 会把它作为 `Authorization: Bearer <jwt>` 发出。
-    # 注：不宜用 ChatOpenAI(http_client=AsyncClient) 注入 httpx.Auth ——
-    # langchain-openai 1.4.x 会同时创建同步+异步两个 openai client，
-    # 只接受单个 `httpx.Client`，传 AsyncClient 会抛 TypeError。
-    if "bigmodel.cn" in (base_url or ""):
-        api_key = resolve_auth_token(api_key, base_url)
-
-    extra_body: dict[str, Any] = {}
-    if no_thinking and "deepseek.com" in (base_url or "").lower():
-        extra_body["thinking"] = {"type": "disabled"}
-
-    kwargs: dict[str, Any] = dict(
-        model=model,
-        base_url=base_url,
-        api_key=api_key,          # 智谱场景已是 JWT；其余走标准 Bearer
-        temperature=temperature,
-        max_tokens=max_tokens,
-        streaming=streaming,
-        timeout=None,             # ChatOpenAI 级别也无超时
-        max_retries=0,            # 手动控制重试（保持现有语义）
-    )
-    if extra_body:
-        kwargs["extra_body"] = extra_body
-    if response_format:
-        # langchain-openai 1.4.x 不把 response_format 作为顶层参数，
-        # 显式放进 model_kwargs 可避免每次调用打出 "not default parameter" 警告。
-        kwargs.setdefault("model_kwargs", {})["response_format"] = response_format
-
-    return ChatOpenAI(**kwargs)
+_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 524})
 
 
-# ── Message conversion ──────────────────────────────────────────────────
+def _is_transient_llm_error(e: BaseException) -> bool:
+    """判断一次失败的 LLM 调用是否为可重试的瞬态错误。
 
-def _lc_tool_calls(openai_tool_calls: list[dict]) -> list[dict]:
-    """把 OpenAI 格式的 tool_calls 转成 LangChain AIMessage 需要的格式。
-
-    OpenAI:  [{"id","type","function":{"name","arguments"(JSON 字符串)}}]
-    LangChain: [{"name","args"(dict),"id","type":"tool_call"}]
+    三级判定（对齐 Pi isRetryableAssistantError）：
+      1. 错误文案命中配额/计费模式 → 不可重试（即便是 429）；
+      2. 带 status_code（openai.APIStatusError 系）→ 看重试状态集；
+      3. 无状态码 → 连接/超时类异常（APIConnectionError / httpx 传输层）可重试。
     """
-    out: list[dict] = []
-    for tc in openai_tool_calls:
-        fn = tc.get("function", {})
-        args = fn.get("arguments", "{}")
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except json.JSONDecodeError:
-                args = {}
-        out.append({
-            "name": fn.get("name", ""),
-            "args": args,
-            "id": tc.get("id", ""),
-            "type": "tool_call",
-        })
-    return out
-
-
-def _to_lc_messages(messages: list[dict]) -> list[Any]:
-    """把 OpenAI 风格 messages 转为 LangChain 消息对象。
-
-    逐个映射 role，保留 assistant 的 tool_calls 与 tool 消息的
-    tool_call_id，否则多轮工具循环无法把工具结果回传给 LLM。
-    """
-    converted: list[Any] = []
-    for m in messages:
-        role = m.get("role", "user")
-        content = m.get("content") or ""
-        if role == "system":
-            converted.append(SystemMessage(content=content))
-        elif role == "assistant":
-            tool_calls = m.get("tool_calls")
-            if tool_calls:
-                converted.append(AIMessage(
-                    content=content, tool_calls=_lc_tool_calls(tool_calls)))
-            else:
-                converted.append(AIMessage(content=content))
-        elif role == "tool":
-            converted.append(ToolMessage(
-                content=content, tool_call_id=m.get("tool_call_id", "")))
-        else:
-            converted.append(HumanMessage(content=content))
-    return converted
+    if _NON_RETRYABLE_MSG.search(str(e)):
+        return False
+    status = getattr(e, "status_code", None)
+    if status is not None:
+        try:
+            return int(status) in _RETRYABLE_STATUS
+        except (TypeError, ValueError):
+            return False
+    import httpx
+    from openai import APIConnectionError
+    return isinstance(e, (APIConnectionError,          # 含 APITimeoutError
+                          httpx.TimeoutException, httpx.NetworkError,
+                          httpx.RemoteProtocolError,
+                          TimeoutError, ConnectionError))
 
 
 # ── Metrics ─────────────────────────────────────────────────────────────
@@ -183,7 +118,80 @@ def _incr_llm() -> None:
     incr_llm()
 
 
-# ── Exposed functions (mirror llm_service.py signatures) ────────────────
+# ── 内部：端点解析 / 事件流 → 边界语义 ─────────────────────────────────
+
+def _resolve_endpoint(ai_config: dict | None) -> ModelEndpoint:
+    """统一端点：ai_config（平台级覆盖）优先，缺省回退平台统一配置。"""
+    cfg = get_config()
+    endpoint = endpoint_from_config(
+        ai_config,
+        default_base_url=cfg.default_llm.base_url,
+        default_model=cfg.default_llm.model,
+    )
+    if not endpoint.api_key:
+        endpoint.api_key = cfg.default_llm.api_key
+    if not endpoint.api_key:
+        raise RuntimeError("平台未配置统一 LLM API Key，无法完成任务")
+    return endpoint
+
+
+def _options(
+    temperature: float,
+    max_tokens: int,
+    no_thinking: bool,
+    thinking_budget: int | None = None,
+    response_format: dict | None = None,
+    tools: list[dict] | None = None,
+    tool_choice: dict | str | None = None,
+) -> StreamOptions:
+    return StreamOptions(
+        temperature=temperature, max_tokens=max_tokens,
+        thinking=ThinkingLevel.OFF if no_thinking else ThinkingLevel.DEFAULT,
+        thinking_budget=thinking_budget,
+        response_format=response_format,
+        tools=tools, tool_choice=tool_choice if tools else None,
+    )
+
+
+async def _drive(
+    endpoint: ModelEndpoint,
+    messages: list[dict],
+    options: StreamOptions,
+    *,
+    reasoning_cb: ReasoningCallback | None = None,
+) -> tuple[str, str, list[dict]]:
+    """跑完一次事件流：聚合 text/thinking，返回 (text, thinking, tool_calls)。
+
+    R2 适配：ERROR 事件 → 重新 raise 原始异常（保持调用方 except 链）。
+    thinking 增量实时推 reasoning_cb（无 cb 时跳过，零开销差异）。
+    """
+    text_parts: list[str] = []
+    thinking_parts: list[str] = []
+    tool_calls: list[dict] = []
+    async for ev in stream_completion(endpoint, messages, options):
+        if ev.type is LLMEventType.TEXT_DELTA:
+            text_parts.append(ev.delta)
+        elif ev.type is LLMEventType.THINKING_DELTA:
+            thinking_parts.append(ev.delta)
+            if reasoning_cb is not None:
+                await _notify(reasoning_cb, ev.delta)
+        elif ev.type is LLMEventType.TOOLCALL_END:
+            for tc in ev.tool_calls:
+                tool_calls.append(_openai_to_reply_tc(tc))
+        elif ev.type is LLMEventType.ERROR:
+            assert ev.error is not None
+            raise ev.error
+    return "".join(text_parts), "".join(thinking_parts), tool_calls
+
+
+def _openai_to_reply_tc(tc: dict) -> dict:
+    """OpenAI tool_calls 元素 → LLMReply.tool_calls 元素（旧形状）。"""
+    fn = tc.get("function", {})
+    args = fn.get("arguments", "{}")
+    return {"id": tc.get("id", ""), "name": fn.get("name", ""), "arguments": args}
+
+
+# ── Exposed functions ───────────────────────────────────────────────────
 
 async def generate(
     messages: list[dict],
@@ -191,21 +199,19 @@ async def generate(
     ai_config: dict | None = None,
     temperature: float = 0.7,
     max_tokens: int = 4096,
-    timeout: float | None = None,   # 与旧签名兼容；ChatOpenAI 层已无超时
-    no_thinking: bool = False,      # QA 调用传 True；DAG 保持 False
+    no_thinking: bool = False,
+    thinking_budget: int | None = None,
     response_format: dict | None = None,
+    reasoning_cb: ReasoningCallback | None = None,
 ) -> str:
-    """General-purpose LLM generation via ChatOpenAI.ainvoke."""
-    model = _build_model(
-        ai_config,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        no_thinking=no_thinking,
-        response_format=response_format,
-    )
+    """General-purpose LLM generation（content 自聚合）。"""
+    endpoint = _resolve_endpoint(ai_config)
+    options = _options(temperature, max_tokens, no_thinking,
+                       thinking_budget, response_format)
     _incr_llm()
-    resp = await model.ainvoke(_to_lc_messages(messages))
-    return resp.content or ""
+    text, _reasoning, _tc = await _drive(
+        endpoint, messages, options, reasoning_cb=reasoning_cb)
+    return text
 
 
 async def stream_chat(
@@ -215,371 +221,194 @@ async def stream_chat(
     temperature: float = 0.7,
     max_tokens: int = 4096,
     no_thinking: bool = False,
-) -> AsyncGenerator[str, None]:
-    """Stream LLM tokens via ChatOpenAI.astream. Yields content deltas."""
-    model = _build_model(
-        ai_config,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        streaming=True,
-        no_thinking=no_thinking,
-    )
+    thinking_budget: int | None = None,
+    reasoning_cb: ReasoningCallback | None = None,
+) -> AsyncIterator[str]:
+    """Stream LLM tokens（text_delta 逐段 yield；thinking 增量推 reasoning_cb）。"""
+    endpoint = _resolve_endpoint(ai_config)
+    options = _options(temperature, max_tokens, no_thinking, thinking_budget)
     _incr_llm()
-    async for chunk in model.astream(_to_lc_messages(messages)):
-        content = chunk.content
-        if content:
-            yield content
+    async for ev in stream_completion(endpoint, messages, options):
+        if ev.type is LLMEventType.TEXT_DELTA:
+            yield ev.delta
+        elif ev.type is LLMEventType.THINKING_DELTA and reasoning_cb is not None:
+            await _notify(reasoning_cb, ev.delta)
+        elif ev.type is LLMEventType.ERROR:
+            assert ev.error is not None
+            raise ev.error
 
 
 async def call_with_tools(
     messages: list[dict],
     tools: list[dict] | None = None,
     ai_config: dict | None = None,
-) -> Any:
-    """Call LLM with optional tool definitions (LangChain). Returns LLMReply.
+    *,
+    tool_choice: dict | str | None = None,
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+    no_thinking: bool = False,
+    on_reject: str = "retry_plain",
+) -> "LLMReply":
+    """Call LLM with optional tool definitions. Returns LLMReply.
 
-    400/422 带 tools 时降级为纯生成重试（保持现有语义）。
+    结构化工具调用传 no_thinking=True（防思考占满 max_tokens 致 content 空）。
+
+    400/422（模型拒绝 tools/tool_choice）：
+      on_reject="retry_plain" → 去掉 tools 纯生成重试；
+      on_reject="raise"       → 抛 ToolRejectError（调用方自行降级）。
+    其余异常照常上抛（保持调用方安全回退链）。
     """
     try:
-        model = _build_model(ai_config, max_tokens=4096)
+        endpoint = _resolve_endpoint(ai_config)
     except RuntimeError as e:
         return LLMReply(text=str(e))
 
-    lc_messages = _to_lc_messages(messages)
-
-    if tools:
-        bound = model.bind_tools(
-            [{"type": "function", "function": t} for t in tools]
-        )
-    else:
-        bound = model
-
+    options = _options(temperature, max_tokens, no_thinking,
+                       tools=tools, tool_choice=tool_choice)
     _incr_llm()
     try:
-        resp = await bound.ainvoke(lc_messages)
+        text, _r, tool_calls = await _drive(endpoint, messages, options)
+        return LLMReply(text=text, tool_calls=tool_calls)
     except Exception as e:
         status = getattr(e, "status_code", None)
         if status in (400, 422) and tools:
+            if on_reject == "raise":
+                raise ToolRejectError(status, repr(e)) from e
             log.warning("LLM rejected tools (status=%s), retrying without", status)
             _incr_llm()
-            resp = await model.ainvoke(lc_messages)
-        else:
-            log.error("LLM call failed: %r", e)
-            return LLMReply(text="")
+            plain = _options(temperature, max_tokens, no_thinking)
+            text, _r, _tc = await _drive(endpoint, messages, plain)
+            return LLMReply(text=text)
+        log.error("LLM call failed: %r", e)
+        return LLMReply(text="")
 
-    # 解析 tool_calls
+
+async def stream_chat_with_tools(
+    messages: list[dict],
+    tools: list[dict] | None,
+    *,
+    token_sink: Callable[[str], Any] | None,
+    ai_config: dict | None = None,
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+    no_thinking: bool = True,
+    thinking_budget: int | None = None,
+    reasoning_cb: ReasoningCallback | None = None,
+) -> "LLMReply":
+    """流式工具调用入口（call_with_tools 的流式变体，Agent-Reach 方案 §2.6）。
+
+    流式正文增量实时推 token_sink；聚合同回合的 tool_calls 后返回
+    LLMReply(text, tool_calls)。
+
+    契约：
+    - tool_calls 为 OpenAI wire 格式 [{id, type:"function",
+      function:{name, arguments}}]——不套 _openai_to_reply_tc（那是
+      call_with_tools 的旧形状）；调用方回喂模型需要 wire 格式。
+    - TEXT_DELTA 实时推 token_sink（保住流式首字延迟）。流式期间无法预知
+      本回合是否以 tool_calls 收尾，故带 tool_calls 回合的 preamble 文本
+      已推出即不撤回（可见即可见）。禁止为丢弃 preamble 而整回合缓冲。
+    - token_sink 与返回的 reply.text 只取其一：调用方用 token_sink，
+      不二次输出 reply.text。
+    - 模型拒绝 tools（400/422）→ 去掉 tools 纯流式重试（对齐
+      call_with_tools on_reject="retry_plain"）；仅当本次调用尚未向
+      token_sink 推过任何文本时才重试（拒绝发生在建连/首包阶段）；
+      已有文本推出则上抛（调用方 fail-open），避免用户看到重复文本。
+    - Pi 式瞬态重试（对齐 PiAgent retryAssistantCall）：限流/5xx/网络/
+      流中断等瞬态错误按 default_llm.transient_max_retries（默认 2）指数
+      退避重试；配额/鉴权/参数类确定性错误立即失败。红线同上一条：
+      已向用户推过任何正文/思考即不重试（重试会重复输出），直接上抛。
+    """
+    endpoint = _resolve_endpoint(ai_config)
+
+    text_parts: list[str] = []
     tool_calls: list[dict] = []
-    for tc in resp.tool_calls or []:
-        args = tc.get("args", {})
-        tool_calls.append({
-            "id": tc.get("id", ""),
-            "name": tc["name"],
-            "arguments": json.dumps(args) if isinstance(args, (dict, list)) else str(args),
-        })
-    return LLMReply(text=resp.content or "", tool_calls=tool_calls)
+    pushed_any = False          # 正文已推用户（不可重试红线）
+    reasoning_pushed = False    # 思考已推用户（同样不可重试）
 
+    async def _consume(options: StreamOptions, collect_tools: bool) -> None:
+        nonlocal pushed_any, reasoning_pushed
+        async for ev in stream_completion(endpoint, messages, options):
+            if ev.type is LLMEventType.TEXT_DELTA:
+                text_parts.append(ev.delta)
+                if ev.delta:
+                    pushed_any = True
+                    if token_sink is not None:
+                        await _notify(token_sink, ev.delta)
+            elif ev.type is LLMEventType.THINKING_DELTA:
+                if reasoning_cb is not None:
+                    reasoning_pushed = True
+                    await _notify(reasoning_cb, ev.delta)
+            elif ev.type is LLMEventType.TOOLCALL_END and collect_tools:
+                tool_calls.extend(ev.tool_calls)
+            elif ev.type is LLMEventType.ERROR:
+                assert ev.error is not None
+                raise ev.error
 
-# ── Low-level call (mirror llm_service._call_llm) ───────────────────────
+    llm_cfg = get_config().default_llm
+    max_attempts = max(1, 1 + int(llm_cfg.transient_max_retries))
+    base_delay = max(0, int(llm_cfg.transient_base_delay_ms)) / 1000.0
+
+    async def _consume_with_retry(options: StreamOptions,
+                                  collect_tools: bool) -> None:
+        """有界瞬态重试：仅未向用户推过任何内容时生效（见契约）。"""
+        for attempt in range(1, max_attempts + 1):
+            try:
+                await _consume(options, collect_tools)
+                return
+            except Exception as e:  # CancelledError 是 BaseException，不受影响
+                if pushed_any or reasoning_pushed:
+                    raise   # 已有用户可见输出：重试会重复，交调用方 fail-open
+                if attempt >= max_attempts or not _is_transient_llm_error(e):
+                    raise
+                delay = base_delay * (2 ** (attempt - 1))
+                text_parts.clear()
+                tool_calls.clear()
+                log.warning("LLM transient error (%r); retry %d/%d in %.1fs",
+                            e, attempt, max_attempts - 1, delay)
+                await asyncio.sleep(delay)
+                _incr_llm()
+
+    options = _options(temperature, max_tokens, no_thinking,
+                       thinking_budget, tools=tools)
+    _incr_llm()
+    try:
+        await _consume_with_retry(options, collect_tools=True)
+    except Exception as e:
+        status = getattr(e, "status_code", None)
+        if status in (400, 422) and tools and not pushed_any:
+            log.warning("LLM rejected tools in stream (status=%s), "
+                        "retrying without tools", status)
+            _incr_llm()
+            await _consume_with_retry(
+                _options(temperature, max_tokens, no_thinking, thinking_budget),
+                collect_tools=False)
+            return LLMReply(text="".join(text_parts))
+        raise
+    return LLMReply(text="".join(text_parts), tool_calls=tool_calls)
+
 
 async def _call_llm(
     messages: list[dict],
     *,
-    model: str | None = None,
-    base_url: str | None = None,
-    api_key: str | None = None,
     ai_config: dict | None = None,
     temperature: float = 0.3,
     max_tokens: int = 4096,
     response_format: dict | None = None,
-    timeout: float | None = None,   # 与旧签名兼容；ChatOpenAI 层已无超时
-    no_thinking: bool = False,      # QA 工具调用禁用；DAG 保持开启
+    no_thinking: bool = False,
+    reasoning_cb: ReasoningCallback | None = None,
 ) -> str:
-    """Low-level LLM call to OpenAI-compatible /chat/completions endpoint.
-
-    Per user directive, ONLY the embedding model runs under the system key;
-    every other LLM task MUST run under the user's own api-key. If no user
-    apiKey is present this raises (callers abort instead of using a system key).
-    """
-    cfg = get_config()
-    if ai_config:
-        _model = model or ai_config.get("modelName") or cfg.evaluator.model
-        _base_url = base_url or ai_config.get("baseUrl") or cfg.evaluator.base_url
-        _api_key = api_key or ai_config.get("apiKey")
-    else:
-        _model = model or cfg.evaluator.model
-        _base_url = base_url or cfg.evaluator.base_url
-        _api_key = api_key
-
-    if not _api_key:
-        raise RuntimeError("用户没有提供 API Key，无法完成任务")
-
-    llm = _build_model(
-        {"modelName": _model, "baseUrl": _base_url, "apiKey": _api_key},
-        temperature=temperature,
-        max_tokens=max_tokens,
-        no_thinking=no_thinking,
-        response_format=response_format,
-    )
+    """Low-level LLM call（memory/compaction/clarify/QU 直接依赖）。"""
+    endpoint = _resolve_endpoint(ai_config)
+    options = _options(temperature, max_tokens, no_thinking,
+                       response_format=response_format)
     _incr_llm()
-    resp = await llm.ainvoke(_to_lc_messages(messages))
-    content = resp.content or ""
+    content, reasoning, _tc = await _drive(
+        endpoint, messages, options, reasoning_cb=reasoning_cb)
     if not content.strip():
-        reasoning = getattr(resp, "reasoning_content", "") or ""
+        # 仅思考无正文 → 返回空串 + warning（调用方按空输出处理）
         log.warning(
             "LLM returned empty content (model=%s, base_url=%s, "
             "reasoning_content_chars=%d) — treat as empty output",
-            _model, _base_url, len(reasoning),
+            endpoint.model, endpoint.base_url, len(reasoning),
         )
     return content
-
-
-# ── Generation with config (mirror llm_service.generate_with_config) ───
-
-async def generate_with_config(
-    messages: list[dict],
-    ai_config: dict | None = None,
-    *,
-    temperature: float = 0.7,
-    max_tokens: int = 4096,
-    tools: list[dict] | None = None,
-    timeout: float | None = None,   # 与旧签名兼容；ChatOpenAI 层已无超时
-) -> str:
-    """LLM generation with per-request AI config override."""
-    cfg = get_config()
-    base_url = (ai_config or {}).get("baseUrl") or cfg.qu.base_url
-    model = (ai_config or {}).get("modelName") or cfg.qu.model
-    api_key = (ai_config or {}).get("apiKey")
-    if not api_key:
-        raise RuntimeError("No user API key configured for generation")
-
-    llm = _build_model(ai_config, temperature=temperature, max_tokens=max_tokens)
-    _incr_llm()
-    lc_messages = _to_lc_messages(messages)
-    if tools:
-        resp = await llm.bind_tools(
-            [{"type": "function", "function": t} for t in tools]
-        ).ainvoke(lc_messages)
-    else:
-        resp = await llm.ainvoke(lc_messages)
-    return resp.content or ""
-
-
-# ── Relevance parsing helpers (mirror llm_service) ──────────────────────
-
-def _norm_label(value: Any) -> str:
-    """Normalise a raw relevance value to one of the three tiers."""
-    s = str(value).strip().lower()
-    if "topic" in s:
-        return "topic_relevant"
-    if s in ("relevant", "true", "1", "yes", "high"):
-        return "relevant"
-    return "irrelevant"
-
-
-def _parse_relevance(raw: str, expected: int) -> list[str] | None:
-    """Parse judge_batch output into a list of relevance labels."""
-    try:
-        text = raw.strip()
-        data = json.loads(text)
-        if isinstance(data, dict):
-            for key in ("results", "verdicts", "data", "items"):
-                if key in data and isinstance(data[key], list):
-                    data = data[key]
-                    break
-            else:
-                arr = []
-                for i in range(expected):
-                    if str(i) in data:
-                        arr.append(_norm_label(data[str(i)]))
-                    else:
-                        return None
-                return arr
-
-        if isinstance(data, list):
-            labels = ["irrelevant"] * expected
-            for item in data:
-                if isinstance(item, dict):
-                    idx = item.get("i", item.get("index", -1))
-                    rel = item.get("relevance", item.get("relevant", "irrelevant"))
-                    if 0 <= idx < expected:
-                        labels[idx] = _norm_label(rel)
-            return labels
-    except (json.JSONDecodeError, TypeError, KeyError):
-        log.debug("Parse relevance failed: %s", raw[:200])
-    return None
-
-
-def _parse_verdicts(raw: str, expected: int) -> list[bool] | None:
-    """Parse LLM output into list of bools (used by sentence-level refinement)."""
-    try:
-        text = raw.strip()
-        data = json.loads(text)
-        if isinstance(data, dict):
-            for key in ("results", "verdicts", "data", "items"):
-                if key in data and isinstance(data[key], list):
-                    data = data[key]
-                    break
-            else:
-                arr = []
-                for i in range(expected):
-                    if str(i) in data:
-                        arr.append(bool(data[str(i)]))
-                    else:
-                        return None
-                return arr
-
-        if isinstance(data, list):
-            verdicts = [False] * expected
-            for item in data:
-                if isinstance(item, dict):
-                    idx = item.get("i", item.get("index", -1))
-                    rel = item.get("relevant", item.get("is_relevant", False))
-                    if 0 <= idx < expected:
-                        verdicts[idx] = bool(rel)
-            if len(data) == expected and all(isinstance(x, bool) for x in data):
-                return data
-            return verdicts
-    except (json.JSONDecodeError, TypeError, KeyError) as e:
-        log.debug("Parse verdicts failed: %s — raw: %s", e, raw[:200])
-    return None
-
-
-# ── Batch judge (quality gate) ──────────────────────────────────────────
-
-async def judge_batch(
-    docs: list[Any],
-    query: str,
-    ai_config: dict | None = None,
-) -> list[str] | None:
-    """Single LLM call to judge relevance of all candidate docs (three-tier).
-
-    Returns list of labels aligned with docs, or None on parse failure.
-    """
-    if not docs:
-        return []
-
-    budget = max(512, len(docs) * 15)
-
-    lines = []
-    for i, d in enumerate(docs):
-        if isinstance(d, dict):
-            title = d.get("title", "") or ""
-            content = d.get("summary", "") or d.get("content", "") or ""
-        else:
-            title = getattr(d, "title", "") or ""
-            content = getattr(d, "content", "") or getattr(d, "summary", "") or ""
-        content = content[:500]
-        lines.append(f"[{i}] 标题: {title}\n内容: {content}")
-
-    prompt = (
-        f"用户查询: {query}\n\n"
-        f"以下是候选文档列表, 请逐条判断每条文档与用户查询的相关性, 分三档:\n"
-        f"  - \"relevant\": 直接回答或高度相关, 命中查询核心意图\n"
-        f"  - \"topic_relevant\": 与查询同属一个主题/话题范畴, 虽不直接回答具体问题但属于相关知识"
-        f"(聚合/总结/分析类查询中, 属于该主题范畴的收藏都应判为 topic_relevant)\n"
-        f"  - \"irrelevant\": 完全不相关, 既不属于主题范畴也不能回答查询\n"
-        f"输出 JSON 数组, 每个元素格式: {{\"i\": <序号>, \"relevance\": \"relevant\"|\"topic_relevant\"|\"irrelevant\"}}\n"
-        f"数组长度必须等于 {len(docs)}。\n\n"
-        + "\n".join(lines)
-    )
-
-    messages = [
-        {"role": "system", "content": "你是一个相关性判定器。只输出 JSON 数组, 不要其他文字。"},
-        {"role": "user", "content": prompt},
-    ]
-
-    for attempt in range(2):
-        try:
-            out = await _call_llm(
-                messages, ai_config=ai_config, temperature=0.0, max_tokens=budget * 2,
-                response_format={"type": "json_object"},
-                timeout=None, no_thinking=True,
-            )
-            labels = _parse_relevance(out, expected=len(docs))
-            if labels is not None:
-                return labels
-        except Exception as e:
-            log.warning("judge_batch attempt %d failed: %r", attempt + 1, e)
-
-    return None  # Both attempts failed
-
-
-# ── Sentence-level refinement (CRAG) ────────────────────────────────────
-
-async def batch_judge_sentences(
-    sentences: list[str],
-    query: str,
-    ai_config: dict | None = None,
-) -> list[str]:
-    """Single LLM call to judge which sentences are relevant to the query.
-
-    Returns the list of sentences that passed (in original order).
-    On parse failure, returns all sentences (fail-open — same as gate).
-    """
-    if not sentences:
-        return []
-
-    lines = [f"[{i}] {s}" for i, s in enumerate(sentences)]
-    prompt = (
-        f"用户查询: {query}\n\n"
-        f"以下是文档中的句子, 请逐句判断每句是否与查询相关。\n"
-        f"输出 JSON 数组, 每个元素: {{\"i\": <序号>, \"relevant\": true/false}}\n"
-        f"数组长度必须等于 {len(sentences)}。\n\n"
-        + "\n".join(lines)
-    )
-
-    messages = [
-        {"role": "system", "content": "你是一个句子相关性判定器。只输出 JSON 数组, 不要其他文字。"},
-        {"role": "user", "content": prompt},
-    ]
-
-    for attempt in range(2):
-        try:
-            out = await _call_llm(
-                messages, ai_config=ai_config, temperature=0.0, max_tokens=2048,
-                response_format={"type": "json_object"},
-                timeout=None, no_thinking=True,
-            )
-            verdicts = _parse_verdicts(out, expected=len(sentences))
-            if verdicts is not None:
-                return [s for s, ok in zip(sentences, verdicts) if ok]
-        except Exception as e:
-            log.warning("batch_judge_sentences attempt %d failed: %r", attempt + 1, e)
-
-    # Fail-open: return all sentences
-    return sentences
-
-
-# ── Summary (for ingestion) ─────────────────────────────────────────────
-
-async def summarize_if_long(
-    text: str, anchor: str, ai_config: dict | None = None
-) -> str:
-    """Compress text for retrieval indexing if it exceeds SUMMARY_BUDGET.
-
-    On failure, fall back to truncation — never block ingestion.
-    """
-    cfg = get_config()
-    budget = cfg.ingestion.summary_budget
-
-    if len(text) <= budget:
-        return text
-
-    try:
-        messages = [
-            {"role": "system", "content": (
-                "你是一个检索索引压缩器。压缩以下内容用于检索索引。"
-                "保留: 名称/品牌/数值/位置/时间等关键实体信息, "
-                "关键事实与数字, "
-                "与笔记主题相关的细节。去掉: 语气词/重复描述/无关闲聊。"
-                f"笔记标题(语义锚点): {anchor}")},
-            {"role": "user", "content": text},
-        ]
-        result = await _call_llm(
-            messages, temperature=0.1, max_tokens=budget * 2, timeout=None,
-            ai_config=ai_config, no_thinking=True,
-        )
-        return result.strip()
-    except Exception as e:
-        log.warning("Summary LLM failed, falling back to truncation: %r", e)
-        return text[:budget * 2]  # Truncation fallback — never block ingestion

@@ -17,6 +17,7 @@ if the total text exceeds 600 chars.
 import hashlib
 import json
 import logging
+import threading
 import time
 from typing import Any
 
@@ -27,6 +28,41 @@ from omnibox_agent.core.auth import resolve_auth_token
 
 log = logging.getLogger(__name__)
 
+# ── 查询级 embedding 缓存（线程安全）──
+# 结构：{cache_key: (expire_ts, vector)}；cache_key = sha256(model|dimension|text)
+# 同一查询文本的 embedding 是确定性函数，跨请求复用可减少智谱 API 调用次数，
+# 直接降低命中外部 API 偶发慢（如 30s+ 抖动）的概率，且不改变向量结果。
+_EMBED_CACHE_TTL_S = 3600.0
+_EMBED_CACHE_MAX = 512
+_embed_cache_lock = threading.Lock()
+_embed_cache: dict[str, tuple[float, list[float]]] = {}
+
+
+def _embed_cache_key(model: str, dimension: int, text: str) -> str:
+    return hashlib.sha256(f"{model}|{dimension}|{text}".encode("utf-8")).hexdigest()
+
+
+def _embed_cache_get(key: str) -> list[float] | None:
+    """取缓存（线程安全）；过期/未命中返回 None。"""
+    with _embed_cache_lock:
+        entry = _embed_cache.get(key)
+        if entry is None:
+            return None
+        expire_ts, vec = entry
+        if time.monotonic() > expire_ts:
+            _embed_cache.pop(key, None)
+            return None
+        return list(vec)
+
+
+def _embed_cache_put(key: str, vec: list[float]) -> None:
+    """写缓存（线程安全）；简单 LRU：超容量丢最旧条目。"""
+    with _embed_cache_lock:
+        if len(_embed_cache) >= _EMBED_CACHE_MAX:
+            oldest = next(iter(_embed_cache))
+            _embed_cache.pop(oldest, None)
+        _embed_cache[key] = (time.monotonic() + _EMBED_CACHE_TTL_S, list(vec))
+
 
 def compute_content_fingerprint(
     title: str | None,
@@ -35,11 +71,10 @@ def compute_content_fingerprint(
     tags: list[str] | None,
     collected_at: str | None,
     updated_at: str | None,
-    ai_tag: str | None,
 ) -> str:
     """Compute a content fingerprint for change detection.
 
-    Covers: title, summary, content_text, tags, collected_at, updated_at, ai_tag.
+    Covers: title, summary, content_text, tags, collected_at, updated_at.
     """
     cfg = get_config()
     parts = [
@@ -49,7 +84,6 @@ def compute_content_fingerprint(
         ",".join(sorted(tags)) if tags else "",
         collected_at or "",
         updated_at or "",
-        ai_tag or "",
         cfg.fingerprint_salt,
     ]
     raw = "|".join(parts)
@@ -96,6 +130,12 @@ def embed_text(text: str, timeout: float = 30.0) -> list[float] | None:
         log.error("Embedding API key not configured")
         return None
 
+    # 查询级缓存：同一 (model, dimension, text) 直接返回，跳过 API 调用
+    cache_key = _embed_cache_key(cfg.model, cfg.dimension, text)
+    hit = _embed_cache_get(cache_key)
+    if hit is not None:
+        return hit
+
     segments = _sample_segments(text, max_total_chars=600)
     if not segments:
         return None
@@ -120,6 +160,7 @@ def embed_text(text: str, timeout: float = 30.0) -> list[float] | None:
     for i in range(dim):
         avg[i] /= len(embeddings)
 
+    _embed_cache_put(cache_key, avg)
     return avg
 
 
@@ -180,6 +221,11 @@ def _call_embedding_api(text: str, timeout: float = 30.0) -> list[float] | None:
     始终使用全局配置的智谱 embedding-3(.env EMBEDDING_* /
     EmbeddingConfig),不使用任何 per-user provider 配置。
     timeout 默认 30.0（现状不变）；recall 热路径由 embed_text 透传 3.0（§12.1）。
+
+    重试：网络/超时/5xx/429 重试 1 次（退避 0.5s）——embedding 是确定性函数，
+    重试不改变结果，只把「单次偶发抖动」换成「换路重试」，成功则质量无损；
+    非重试类 4xx（鉴权/参数）立即失败。显式 httpx.Timeout：connect 单独设短
+    （连不上快速失败），read/write/pool 用 timeout。
     """
     cfg = get_config().embedding
     url = _build_url(cfg.base_url, "/embeddings")
@@ -194,25 +240,47 @@ def _call_embedding_api(text: str, timeout: float = 30.0) -> list[float] | None:
     if cfg.model == "embedding-3":
         body["dimensions"] = cfg.dimension
 
-    try:
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(
-                url,
-                json=body,
-                headers={
-                    "Authorization": f"Bearer {auth_token}",
-                    "Content-Type": "application/json",
-                },
-            )
-            if resp.status_code != 200:
-                log.error("Embedding API error %s: %s", resp.status_code, resp.text[:200])
-                return None
+    # 显式 Timeout：connect 单独设短（快速失败），其余用 timeout
+    client_timeout = httpx.Timeout(timeout, connect=min(timeout, 10.0))
 
-            data = resp.json()
-            return data["data"][0]["embedding"]
-    except Exception as e:
-        log.error("Embedding API call failed: %s", e)
-        return None
+    last_err: Exception | None = None
+    attempts = 2  # 原始 + 1 次重试
+    for attempt in range(attempts):
+        if attempt > 0:
+            time.sleep(0.5)
+        try:
+            with httpx.Client(timeout=client_timeout) as client:
+                resp = client.post(
+                    url,
+                    json=body,
+                    headers={
+                        "Authorization": f"Bearer {auth_token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+            if resp.status_code == 200:
+                data = resp.json()
+                return data["data"][0]["embedding"]
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_err = RuntimeError(
+                    f"embedding retryable error {resp.status_code}: {resp.text[:200]}")
+                log.warning("embedding attempt %d/%d failed (retryable): %s",
+                            attempt + 1, attempts, last_err)
+                continue
+            # 4xx 非重试类：重试无意义
+            log.error("Embedding API error %s: %s", resp.status_code, resp.text[:200])
+            return None
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            last_err = e
+            log.warning("embedding attempt %d/%d failed (transport): %s",
+                        attempt + 1, attempts, e)
+            continue
+        except Exception as e:
+            log.error("Embedding API call failed: %s", e)
+            return None
+
+    log.error("embedding failed after %d attempts: %s", attempts, last_err)
+    return None
 
 
 def _call_embedding_api_batch(texts: list[str]) -> list[list[float]] | None:

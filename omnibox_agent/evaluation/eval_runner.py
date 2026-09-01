@@ -127,8 +127,8 @@ class EvalRunner:
         Issue #10: Returns "not_wired" gate_decision when pipeline is not connected,
         instead of silently returning fake metrics. When the pipeline is wired:
           1. Create an AgentContext with the query
-          2. Run the full pipeline (or just retrieve + gate)
-          3. Extract metrics from ctx.metrics and ctx.flags
+          2. Run the full pipeline (retrieve + budget fit)
+          3. Read artifacts/fused_items（v4.2：Gate 门控已移除，无 gate 判定）
         """
         start = time.monotonic()
 
@@ -139,21 +139,18 @@ class EvalRunner:
 
             if harness.get("ask") is not None:
                 from omnibox_agent.agent.context import AgentContext
-                from omnibox_agent.services.ai_config_store import get_user_ai_config
 
-                ai_config = get_user_ai_config(eq.user_id) or {}
                 ctx = AgentContext(input={
                     "query": eq.query,
                     "user_id": eq.user_id,
-                    "ai_config": ai_config,
                 })
 
-                # 通过 LangGraph QA 子图运行检索+门控（Act/Build 节点 eval 不消费）
-                from omnibox_agent.agent.graph_qa import run_qa_graph
+                # 通过 LangGraph QA 子图运行检索（Act/Build 节点 eval 不消费）
+                from omnibox_agent.app.qa.graph import run_qa_graph
                 await run_qa_graph(ctx)
                 retrieval = ctx.artifacts.get("retrieval")
                 if retrieval and hasattr(retrieval, "fused_items"):
-                    gated_ids = [
+                    top_ids = [
                         item.get("content_id")
                         for item in retrieval.fused_items
                         if item.get("content_id")
@@ -162,8 +159,8 @@ class EvalRunner:
                     return EvalResult(
                         query=eq.query,
                         expected_content_ids=set(eq.expected_content_ids),
-                        retrieved_content_ids=gated_ids[:20],
-                        gated_content_ids=gated_ids[:20],
+                        retrieved_content_ids=top_ids[:20],
+                        gated_content_ids=top_ids[:20],
                         gate_decision="proceed",
                         llm_calls=ctx.llm_call_count,
                         latency_s=latency,

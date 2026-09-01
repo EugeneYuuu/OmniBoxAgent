@@ -105,6 +105,12 @@ def reset_collection() -> None:
     except Exception:
         pass
     _collection = None
+    # P2 §19：向量集合整体销毁 = 无主全局变更，递增全局 epoch 失效所有用户缓存
+    try:
+        from omnibox_agent.services.retrieval_cache import bump_vector_version
+        bump_vector_version()
+    except Exception:  # noqa: BLE001 —— best-effort
+        pass
 
 
 def upsert_vectors(
@@ -213,7 +219,7 @@ def get_fingerprints(content_ids: list[int]) -> dict[int, str]:
         if fetched and fetched["ids"]:
             for cid_str, meta in zip(fetched["ids"], fetched["metadatas"]):
                 if meta and "content_id" in meta:
-                    result[meta["content_id"]] = meta.get("fingerprint", "")
+                    result[int(meta["content_id"])] = meta.get("fingerprint", "")
     except Exception:
         pass
 
@@ -221,15 +227,15 @@ def get_fingerprints(content_ids: list[int]) -> dict[int, str]:
     missing = [cid for cid in content_ids if cid not in result]
     if missing:
         try:
-            # ChromaDB where with $in on metadata content_id
+            # ChromaDB metadata content_id 存的是 str，$in 必须用 str 列表才能命中
             fetched = coll.get(
-                where={"content_id": {"$in": missing}},
+                where={"content_id": {"$in": [str(c) for c in missing]}},
                 include=["metadatas"],
             )
             if fetched and fetched["metadatas"]:
                 for meta in fetched["metadatas"]:
                     if meta and "content_id" in meta:
-                        cid = meta["content_id"]
+                        cid = int(meta["content_id"])
                         if cid in missing:
                             # Prefer main vector fingerprint
                             if meta.get("vec_type") == "main" or cid not in result:
@@ -237,6 +243,7 @@ def get_fingerprints(content_ids: list[int]) -> dict[int, str]:
         except Exception:
             pass
 
+    # result 的 key 统一为 int（与调用方 content_ids 类型一致）
     return result
 
 

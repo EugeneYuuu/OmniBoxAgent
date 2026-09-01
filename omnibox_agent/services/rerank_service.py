@@ -3,14 +3,14 @@
 设计（RAG_TWO_STAGE_RETRIEVAL_DESIGN.md §4）：
   - 云端 HTTP rerank，粗召回（ChromaDB 向量）之后、eff_top_n 截取之前。
   - 每条候选写回 item["rerank_score"]（relevance_score，0~1），不覆盖 rrf_score
-    （方案 B：下游 fit_budget/_drill_comments 按 rerank_score 定序、降级回退 rrf_score）。
+    （方案 B：下游 fit_budget 按 rerank_score 定序、降级回退 rrf_score）。
   - 缓存按 (rerank_model, query_hash) → {document 内容哈希: score} 对齐——relevance
     是 (model, query, document) 的确定性函数，与候选池顺序/批次无关，收藏库更新后
     index 映射会把分数安到错误条目上，内容哈希不会。
   - 降级策略：异常/超时/限流 → raise，由调用方回退 RRF（log.warning + trace），
     本模块不吞异常（禁止静默 except: pass）。
 
-线程模型：retrieve_pipeline 的全部调用方（ask_agent / qa_complex / creative_solver）
+线程模型：retrieve_pipeline 的全部调用方（ask_agent / creative_solver）
 已用 run_blocking 把它放进 8-ticket 有界线程池执行，rerank 作为其内部同步 HTTP
 调用天然跑在线程池中，无需再包一层。因此：
   - HTTP 必须设显式 rerank_timeout_s——无超时的慢调用会占住线程位；
@@ -23,6 +23,7 @@ import hashlib
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
@@ -85,18 +86,38 @@ def rerank(query: str, candidates: list[dict], *, top_n: int) -> list[dict]:
     if need_idx:
         # 批次上限 = rerank_max_candidates（自设防线，§6：真实约束是 TPM/单请求
         # token 规模）。粗排召回的全量候选（未指定条数时可达数百）在此被切成
-        # 多批串行请求——relevance 是 (model, query, document) 的确定性函数，
-        # 分批不改变各文档得分，合并后全量统一按分数排序，无混合序。
+        # 多批请求——relevance 是 (model, query, document) 的确定性函数，
+        # 分批（无论串行还是并发）都不改变各文档得分，合并后全量统一按分数
+        # 排序，无混合序。故多批可并发发起以缩短墙钟时间，结果与串行逐字节一致。
+        # 并发上限受 _qps_sem(_MAX_CONCURRENT) 约束，不额外放大云端压力。
         batch_size = max(1, cfg.rerank_max_candidates)
-        for start in range(0, len(need_idx), batch_size):
-            batch_idx = need_idx[start:start + batch_size]
+        batches = [
+            need_idx[start:start + batch_size]
+            for start in range(0, len(need_idx), batch_size)
+        ]
+        if len(batches) == 1:
             scores = _call_rerank_api(
                 query=query,
-                documents=[documents[i] for i in batch_idx],
-                top_n=len(batch_idx),
+                documents=[documents[i] for i in batches[0]],
+                top_n=len(batches[0]),
             )
-            for i, score in zip(batch_idx, scores):
+            for i, score in zip(batches[0], scores):
                 cached[doc_hashes[i]] = score
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(batches), _MAX_CONCURRENT)) as ex:
+                futures = [
+                    ex.submit(
+                        _call_rerank_api,
+                        query=query,
+                        documents=[documents[i] for i in b],
+                        top_n=len(b),
+                    )
+                    for b in batches
+                ]
+                for b, fut in zip(batches, futures):
+                    scores = fut.result()  # 任一批异常在此抛出，调用方回退 RRF
+                    for i, score in zip(b, scores):
+                        cached[doc_hashes[i]] = score
         _cache_put(cfg.rerank_model, query_hash, cached)
 
     # 写回 rerank_score（不覆盖 rrf_score，方案 B），按分数降序截断

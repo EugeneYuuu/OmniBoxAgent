@@ -320,9 +320,9 @@ class SkillManager:
             from omnibox_agent.core.config import get_config
 
             cfg = get_config()
-            selector_model = self.config.selector_model or cfg.evaluator.model
-            selector_base_url = self.config.selector_base_url or cfg.evaluator.base_url
-            selector_api_key = self.config.selector_api_key or cfg.evaluator.api_key
+            selector_model = self.config.selector_model or cfg.default_llm.model
+            selector_base_url = self.config.selector_base_url or cfg.default_llm.base_url
+            selector_api_key = self.config.selector_api_key or cfg.default_llm.api_key
             ai_config = {
                 "modelName": selector_model,
                 "baseUrl": selector_base_url,
@@ -341,7 +341,7 @@ class SkillManager:
                 [{"role": "system", "content": system},
                  {"role": "user", "content": user}],
                 ai_config=ai_config,
-                temperature=0.0, max_tokens=256, timeout=30,
+                temperature=0.0, max_tokens=256,
                 no_thinking=True,
             )
             return _parse_llm_selection(raw, candidates)

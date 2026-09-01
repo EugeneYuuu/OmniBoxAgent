@@ -12,12 +12,16 @@ Confidence rule (§9.7): takes the worst tier across all sub-results.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 from omnibox_agent.core.config import get_config
 from omnibox_agent.models.note import SubTask, SubResult, ConflictPair, ReflectResult
 from omnibox_agent.services.llm_service import generate
+from omnibox_agent.agent.orchestration.intent_recognizer import (
+    append_suggestions_instruction,
+)
 
 log = logging.getLogger(__name__)
 
@@ -85,6 +89,8 @@ async def synthesize(
     conflicts: list[ConflictPair],
     ctx: Any,
     token_cb: Any = None,
+    *,
+    reasoning_cb=None,
 ) -> dict[str, Any]:
     """§9.8: Synthesize final answer from all sub-results.
 
@@ -139,30 +145,51 @@ async def synthesize(
     try:
         skills = ctx.artifacts.get("skills")
         if skills is not None and getattr(skills, "instructions", ""):
-            from omnibox_agent.agent.graph_skill import build_skill_instructions
+            from omnibox_agent.services.skill_service import build_skill_instructions
             prompt[0]["content"] += build_skill_instructions(
                 skills.instructions, "【技能指令-合成阶段】")
     except Exception as e:
         log.debug("Synthesize skill injection skipped: %s", e)
 
-    # 7. LLM call — runs under the user's own api-key (never the system key)
+    # 单次调用追问模板：追加到 system 提示（前端 markdown 解析截断）
+    try:
+        append_suggestions_instruction(prompt)
+    except Exception as e:
+        log.debug("Synthesize suggestions instruction skipped: %r", e)
+
+    # 7. LLM call — 统一走平台配置（cfg.default_llm）。
     #    有 token_cb 时改为流式（逐 token 实时下发），无则非流式聚合。
+    #    synthesize 是对 solve 已成稿章节的合并组装（同 QA 作答），关思考：
+    #    实测思考期占 162s 合成耗时的大头；输出上限走配置（默认 6144）。
     ctx.llm_call_count += 1
+    max_tokens = cfg.generation.synthesize_max_tokens
     answer = ""
     try:
         if token_cb is not None:
             from omnibox_agent.services.llm_service import stream_chat
-            async for tok in stream_chat(
-                prompt, ai_config=ctx.input.get("ai_config"),
-                temperature=0.7, max_tokens=20480,
-                no_thinking=False,  # synthesize 保留 thinking + 20480
-            ):
-                answer += tok
-                await token_cb(tok)
+
+            async def _collect():
+                nonlocal answer
+                async for tok in stream_chat(
+                    prompt,
+                    temperature=0.7, max_tokens=max_tokens,
+                    no_thinking=True,
+                    reasoning_cb=reasoning_cb,
+                ):
+                    answer += tok
+                    await token_cb(tok)
+
+            # 总时长兜底（防挂死）：2026-08-31 实测 provider 流式连接打开后停住、
+            # 不再出数据，而此前 httpx read 超时为 None + 此处无 wait_for → 整请求
+            # 无限挂起（status 永远 running、前端"卡住"）。超时保留已生成部分，
+            # 走下方 except 分支：partial 答案优于无限挂起。
+            await asyncio.wait_for(_collect(), timeout=180)
         else:
             answer = await generate(
-                prompt, ai_config=ctx.input.get("ai_config"),
-                temperature=0.7, max_tokens=20480, timeout=None,
+                prompt,
+                temperature=0.7, max_tokens=max_tokens,
+                no_thinking=True,
+                reasoning_cb=reasoning_cb,
             )
     except Exception as e:
         log.error("Synthesize LLM failed: %r — using fallback merge", e)
@@ -203,7 +230,10 @@ def _format_background(variant_pool: list[dict]) -> str:
     parts = []
     for d in variant_pool[:10]:  # Cap at 10 for background
         title = d.get("title", "")
-        summary = d.get("summary", "") or d.get("content", "")
+        # P1 §15.1：variant pool 改由 retrieve_many 提供未收口候选——
+        # 候选层不加载详情（§4），item 无 summary/content，兜底 document。
+        summary = (d.get("summary", "") or d.get("content", "")
+                   or d.get("document", ""))
         cid = d.get("content_id", "")
         if title or summary:
             parts.append(f"- {title}: {summary[:200]}\n  content_id: {cid}")

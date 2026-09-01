@@ -74,7 +74,7 @@ def get_content_by_ids(content_ids: list[int], account_ids: list[str]) -> list[d
             text("""
                 SELECT c.id, c.title, c.summary, c.platform, c.platform_name,
                        c.author_name, c.cover, c.original_url, c.collected_at,
-                       c.updated_at, c.ai_tag
+                       c.updated_at
                 FROM content_items c
                 WHERE c.id IN :ids AND c.account_id IN :aids
             """),
@@ -171,7 +171,7 @@ def get_all_content_for_user(account_ids: list[str], favorite_only: bool = True)
         sql = f"""
             SELECT c.id, c.title, c.summary, c.platform, c.platform_name,
                    c.author_name, c.cover, c.original_url, c.collected_at,
-                   c.updated_at, c.ai_tag, c.account_id
+                   c.updated_at, c.account_id
             FROM content_items c WHERE {where_clause}
         """
         result = session.execute(text(sql), params)

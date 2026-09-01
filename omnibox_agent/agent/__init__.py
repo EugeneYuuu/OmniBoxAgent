@@ -20,13 +20,17 @@ _MODULE_MAP: dict[str, str] = {
     "PipelineAborted": "omnibox_agent.agent.loop",
     "ExecutorBusyError": "omnibox_agent.agent.loop",
     "AgentHarness": "omnibox_agent.agent.harness",
-    "create_ask_agent": "omnibox_agent.agent.ask_agent",
+    "create_ask_agent": "omnibox_agent.app.qa.steps",
     "McpClient": "omnibox_agent.agent.mcp_client",
     "McpRegistry": "omnibox_agent.agent.mcp_client",
     "McpManager": "omnibox_agent.agent.mcp_client",
     "McpStore": "omnibox_agent.agent.mcp_client",
     # Orchestration
     "ComplexityRouter": "omnibox_agent.agent.orchestration.router",
+    "IntentRoute": "omnibox_agent.agent.orchestration.router",
+    "UnifiedIntentResult": "omnibox_agent.agent.orchestration.intent_recognizer",
+    "recognize_intent": "omnibox_agent.agent.orchestration.intent_recognizer",
+    "generate_greeting": "omnibox_agent.agent.orchestration.intent_recognizer",
 }
 
 

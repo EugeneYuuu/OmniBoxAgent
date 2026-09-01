@@ -147,6 +147,21 @@ async def lifespan(app: FastAPI):
 
     log.info("OmniBoxAgent started successfully with %d agents", status.get("agents", 0))
 
+    # 预热 jieba 分词词典（约 1s）：jieba 首次调用会在请求线程内同步构建
+    # prefix dict，把这一秒算进首个请求的响应时延；且构建期持全局锁，
+    # 并发首请求会互相阻塞。放到启动阶段一次性完成，首个请求不再承担。
+    # 失败不阻断启动（分词只是关键词召回的辅助手段，缺失可降级）。
+    try:
+        import time as _time
+
+        _t0 = _time.monotonic()
+        import jieba  # noqa: F401
+
+        jieba.lcut("预热分词词典")
+        log.info("jieba warmed up in %.2fs", _time.monotonic() - _t0)
+    except Exception as e:
+        log.warning("jieba warm-up failed (non-fatal): %s", e)
+
     yield
 
     # Shutdown

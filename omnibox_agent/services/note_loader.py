@@ -1,7 +1,8 @@
 """v4.1 NoteRecord loader — bridges MySQL content_items/content_images to NoteRecord.
 
 Reads from the existing OmniHub_server MySQL database (read-only):
-  - content_items: id, title, summary, platform, ..., video_url, ai_tag
+  - content_items: id, title, summary, platform, ..., video_url
+  - content_tags:  手动 + AI 统一标签（GROUP_CONCAT 聚合成逗号分隔字符串）
   - content_images: id, content_item_id, image_url, sort_order
 
 Maps to NoteRecord for the v4.1 ingestion pipeline.
@@ -10,7 +11,6 @@ Maps to NoteRecord for the v4.1 ingestion pipeline.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 from typing import Any
 
@@ -30,14 +30,27 @@ def load_note_by_id(note_id: str | int) -> NoteRecord | None:
     """
     session = get_session()
     try:
+        # GROUP_CONCAT 默认上限 1024 字节，标签多时截断 metadata tags；
+        # 放宽到 64KB（连接级，best-effort，失败不阻断查询）。
+        try:
+            session.execute(text("SET SESSION group_concat_max_len = 65535"))
+        except Exception:
+            pass
         # Load content item
         row = session.execute(
             text("""
                 SELECT c.id, c.title, c.summary, c.platform, c.platform_name,
                        c.author_name, c.cover, c.original_url, c.video_url,
-                       c.collected_at, c.updated_at, c.ai_tag,
+                       c.collected_at, c.updated_at,
+                       ct.tags,
                        c.account_id, a.user_id, u.user_code
                 FROM content_items c
+                LEFT JOIN (
+                    SELECT content_item_id,
+                           GROUP_CONCAT(tag_name ORDER BY tag_name SEPARATOR ',') AS tags
+                    FROM content_tags
+                    GROUP BY content_item_id
+                ) ct ON ct.content_item_id = c.id
                 JOIN platform_accounts a ON c.account_id = a.id
                 JOIN users u ON a.user_id = u.id
                 WHERE c.id = :cid
@@ -96,15 +109,8 @@ def load_note_by_id(note_id: str | int) -> NoteRecord | None:
         # Load comments from content_comments (ParseVideoLink 解析的评论)
         comments = _load_comments(int(note_id), session)
 
-        # Parse ai_tag (JSON array string → comma-separated)
-        tags = data.get("ai_tag") or ""
-        if tags:
-            try:
-                tag_list = json.loads(tags)
-                if isinstance(tag_list, list):
-                    tags = ",".join(tag_list)
-            except (json.JSONDecodeError, TypeError):
-                pass
+        # Tags: content_tags 聚合结果（手动 + AI 统一，逗号分隔字符串）
+        tags = data.get("tags") or ""
 
         return NoteRecord(
             id=str(data["id"]),
@@ -144,14 +150,28 @@ def load_notes_for_user(user_id: str, account_ids: list[str]) -> list[NoteRecord
 
     session = get_session()
     try:
+        # GROUP_CONCAT 默认上限 1024 字节，标签多时截断 metadata tags；
+        # 放宽到 64KB（连接级，best-effort，失败不阻断查询）。
+        try:
+            session.execute(text("SET SESSION group_concat_max_len = 65535"))
+        except Exception:
+            pass
         rows = session.execute(
             text("""
                 SELECT c.id, c.title, c.summary, c.platform, c.platform_name,
                        c.author_name, c.cover, c.original_url, c.video_url,
-                       c.collected_at, c.updated_at, c.ai_tag,
+                       c.collected_at, c.updated_at,
+                       ct.tags,
                        c.account_id
                 FROM content_items c
+                LEFT JOIN (
+                    SELECT content_item_id,
+                           GROUP_CONCAT(tag_name ORDER BY tag_name SEPARATOR ',') AS tags
+                    FROM content_tags
+                    GROUP BY content_item_id
+                ) ct ON ct.content_item_id = c.id
                 WHERE c.account_id IN :aids
+                GROUP BY c.id
                 ORDER BY c.id ASC
             """),
             {"aids": tuple(account_ids)},
@@ -204,14 +224,7 @@ def load_notes_for_user(user_id: str, account_ids: list[str]) -> list[NoteRecord
                     note_id=note_id,
                 ))
 
-            tags = data.get("ai_tag") or ""
-            if tags:
-                try:
-                    tag_list = json.loads(tags)
-                    if isinstance(tag_list, list):
-                        tags = ",".join(tag_list)
-                except (json.JSONDecodeError, TypeError):
-                    pass
+            tags = data.get("tags") or ""
 
             notes.append(NoteRecord(
                 id=note_id,
