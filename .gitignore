@@ -14,6 +14,7 @@ docs/
 .qoder/
 scripts/
 tests/
+skills/
 
 # ---------- 隐私 / 敏感配置文件 ----------
 # 含真实 token（如 MODELSCOPE_TOKEN），勿提交；

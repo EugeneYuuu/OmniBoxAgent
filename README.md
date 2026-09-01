@@ -4,7 +4,7 @@
 
 **OmniBoxAgent** 为 OmniBox 私人收藏管理产品提供 AI 问答能力：将各平台收藏的内容转化为统一的知识库，支持自然语言提问，回答均基于用户自有内容生成并附原文出处；复杂问题自动拆解执行，用户偏好持续沉淀，问答体验随使用不断优化。
 
-技术上，服务以 **FastAPI + LangGraph** 编排 QA 与 Creative 两条流式管线，通过 **ChromaDB 混合检索 + 多轮 LLM 判定**（查询理解、复杂度分类、澄清、质量门控、反思）输出"边算边输出"（NDJSON 流式）回答，并支持 **SKILL 渐进式加载**、**MCP 工具接入**与**会话记忆（Session Tree + Compaction）**。
+技术上，服务以 **FastAPI + LangGraph** 编排 QA 与 Creative 两条流式管线，通过 **ChromaDB 混合检索 + 组合分精排（RRF×sim × rerank）**、**有界检索循环（决策小模型优先）**与**多轮 LLM 判定**（查询理解、复杂度分类、澄清、反思）输出"边算边输出"（NDJSON 流式）回答，并支持 **SKILL 渐进式加载**、**Agent-Reach / MCP 工具接入**（信息空洞时主动补外部事实）与**会话记忆（Session Tree + Compaction）**。
 
 ---
 
@@ -25,7 +25,7 @@ OmniBoxAgent 解决一个核心问题：用户跨平台收藏的内容是碎片�
 
 - **流式问答**：`/v1/ask/stream` 以 NDJSON 逐 token 输出，支持 `thinking / references / token / clarify / done / error` 事件。
 - **复杂度路由**：LLM-as-a-Judge 判定复杂度，简单问题走 QA 子图，复杂问题走 Creative DAG 子图。
-- **混合检索**：向量检索（embedding）+ RRF 融合（tag 加权 + 新鲜度衰减），与召回集一致地统计数量/平台分布。
+- **混合检索 + 组合分精排**：向量检索（embedding）+ RRF×sim 融合 + 云端 bge-reranker 复排，以组合分（rrf_score × rerank_score）定序并做相对截断（10%），与召回集一致地统计数量/平台分布。
 - **Creative Plan-Solve-Reflect-Synthesize**：复杂问题拆解成 DAG 子任务，波浪式并行求解、四维反思（覆盖/质量/合规/幻觉）、多轮重规划，收敛后合成最终答案。
 - **澄清机制（Clarify）**：在 QA Reason / DAG Plan·Reflect·Synthesize 节点按需追问，支持链内多次澄清、resume 恢复、Reflect 强制澄清（replan 多轮仍有 poor/conflicts 时绕过置信度门控触发）。
 - **会话记忆（可选）**：Session Tree + 同步 Compaction，支持会话内指代查询（"上面说的什么"）与跨轮上下文。
@@ -73,17 +73,18 @@ OmniBoxAgent 解决一个核心问题：用户跨平台收藏的内容是碎片�
 
 ## RAG 知识库检索流程
 
-Simple 与 Complex 两条流程都共享同一套检索管线。从查询进入到最终交付结构化上下文，共经历 **5 个连续阶段**，每一步都有明确输入输出和兜底策略：
+Simple 与 Complex 两条流程都共享同一套检索管线。从查询进入到最终交付结构化上下文，共经历 **6 个连续阶段**：
 
 ```
-向量搜索 → 融合排序 → 质量门控 → 精炼 → Token 预算
+粗召回 → 检索循环(可选) → RRF×sim 融合 → 云端精排(组合分) → 相对截断 → Token 预算
 ```
 
-1. **向量搜索**：三维（正文 / 媒体文字 / 评论）独立向量检索，评论预算独立、max-pool 聚合。
-2. **融合排序**：RRF 融合（tag 软提升 / 记忆 ×1.1 / 条件衰减）。
-3. **质量门控**：三级门控（三标签判定 / fail-open / 兜底链每级 ≤ 1）。
-4. **精炼（CRAG）**：句子级精炼（>300 字或失败回退原文）。
-5. **Token 预算**：首条完整、聚合独立大预算，按余量截断。
+1. **粗召回**：三维（正文 / 媒体文字 / 评论）独立向量检索，评论预算独立、max-pool 聚合。
+2. **检索循环（可选，QA 主路径）**：入口门控仅保留结构性例外（降级/计数/时间列举跳过），其余语义查询一律进入，由**决策小模型**（4B，格式失败回退大模型）判断 stop / search / tool。循环内工具为收藏库内只读检索（semantic/filtered/temporal/count/expand_related），**只补召回、不补外部信息**。
+3. **RRF×sim 融合**：RRF 融合（tag 软提升 / 记忆 ×1.1）+ 乘向量相似度，放大相关/无关差距。
+4. **云端精排（组合分）**：bge-reranker-v2-m3 复排后，以**组合分 = rrf_score × rerank_score** 定序——单信号各有病灶（rerank 泛化假高、RRF×sim 边界压缩），相乘互相纠偏，是收口层唯一权威排序分。
+5. **相对截断**：保留 `combo ≥ max(combo) × 0.10`（可配），替代绝对阈值 + 固定 top N——embedding 相似度窄带下自适应砍掉无关尾，5 query 实测保留 7~16 条、无关混入 ≈ 1 条。
+6. **Token 预算**：首条完整、聚合独立大预算，按余量截断。
 
 ---
 
@@ -187,12 +188,14 @@ curl http://localhost:8100/health
 | 查询理解 | `QU_BASE_URL` `QU_MODEL` `QU_API_KEY` | 用户级 key 下运行 |
 | 服务 | `AGENT_HOST` `AGENT_PORT` | 默认 `0.0.0.0:8100` |
 | 检索 | `RETRIEVAL_TOP_N` `RETRIEVAL_CANDIDATE_N` `UNBOUNDED_*` `RRF_*` | 融合检索参数 |
+| 精排 | `RERANK_MODEL` `RERANK_COMBO_CUTOFF` `RERANK_KEEP_TOP_N` | 云端 rerank 模型 / 组合分相对截断系数 / 旧固定 top N（已废弃） |
+| 检索循环 | `RETRIEVAL_LOOP_SMALL_MODEL` `RETRIEVAL_LOOP_DECISION_MAX_TOKENS` `RETRIEVAL_LOOP_*` | 决策小模型开关 / 决策 token 上限 / 轮次·超时预算 |
 | MCP | `MCP_ENABLED` `MCP_SERVERS` | 外部 MCP Server JSON 配置 |
 | 熔断 | `CB_FAILURE_THRESHOLD` `CB_OPEN_SECONDS` | 按 base_url 熔断 |
 | 限流 | `RATE_LIMIT_ENABLED` `RATE_LIMIT_RPM` | `/v1/ask/stream` 每分钟上限 |
 | 澄清 | `CLARIFY_*` `REFLECT_FORCE_*` | 澄清计数 / 置信度 / 强制澄清阈值 |
 | Creative | `CREATIVE_MODE` `ABSOLUTE_MAX_ROUNDS` `CONVERGENCE_PATIENCE` | DAG 轮数 / 收敛控制 |
-| 门控 | `GATE_ENABLED` `REFINEMENT_MIN_CHARS` `MAX_ONDEMAND_IMAGES` | CRAG 质量门控 |
+| 门控 | `GATE_ENABLED` `REFINEMENT_MIN_CHARS` `MAX_ONDEMAND_IMAGES` | 兼容保留（CRAG 精炼已由 rerank 精排取代，字段仅兼容旧 env） |
 | 生成 | `CONTEXT_TOKEN_BUDGET` `SYNTHESIZE_TOKEN_BUDGET` | token 预算 |
 | SKILL | `SKILL_ENABLED` `SKILL_MATCH_MODE` `SKILL_ADMIN_KEY` | 渐进式加载开关与鉴权 |
 | 记忆 | `MEMORY_ENABLED` `MEMORY_WHITELIST_USERS` | 默认关闭，灰度开启 |
@@ -294,6 +297,23 @@ skill → plan → solve → reflect → { synthesize | replan → solve } → d
 - **Synthesize**：all-empty 短路或完整合成，逐 token 流式输出。
 
 收敛保证：轮数 ≤ 10、连续 2 轮无改善即止损、单任务最多 2 次重跑、无时间上限（用户指令）。
+
+### 工具调用决策与信息空洞判定
+
+是否调用工具（Agent-Reach 联网 / 高德 POI / 未来新增工具）由**工具循环侧**的 LLM 自主决策，判断依据是**「信息是否足以完整回答」而非「召回条数多少」**：
+
+- **信息空洞导向**：即使命中多条内容，只要关键维度缺失（位置 / 避坑 / 价格 / 同价位性价比 / 营业时间 / 最新动态等）就应主动调工具补齐；即使只召回一两条但信息齐全则无需调用。
+- **检索循环 vs 工具循环分工**：检索循环（`decide_next_action`）只判**收藏库召回充分性**（是否还有相关候选没召回到），工具面为收藏库内只读检索；**库外信息空洞由工具循环补**，两者不混。
+- **宽容匹配（近邻兜底）**：当收藏无精确子类时，子任务生成 LLM 先说明差异，再列出最接近的相关内容并询问是否展开——`_is_empty_apology` 对含真实引用（`content://`）的内容不判空，避免有相关却答没有。
+- **Planner query 保持全集**：子任务 query 只写全集主题词，细分维度（如经典景点）进 constraints，避免检索窗口被窄化到收藏里不存在的子集。
+
+### 检索循环（有界迭代补检）
+
+QA 主路径粗召回后进入检索循环（入口门控仅拦结构性例外）：
+
+- **决策小模型优先**：每轮 `decide_next_action` 先用 Qwen3.5-4B（复用 L2 系统 key）出 stop/search/tool，格式非法自动回退大模型——实测决策耗时 4.29s→0.61s（平均 7x，最差 26x），动作一致率 87.5%。
+- **门控去写死**：不再用候选数/相似度阈值拦截，语义查询一律进循环由 LLM 判断；只保留 degraded / COUNT / 时间列举跳过。
+- **工具面**：白名单 5 个收藏库内只读工具（semantic/filtered/temporal/count/expand_related），经参数校验 → 铁律 → 预算治理（请求 ≤3 / 日 ≤2000）→ 执行 → 归一化五段管道。
 
 ### 澄清机制（Clarify）
 
