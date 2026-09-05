@@ -755,10 +755,9 @@ def _should_skip_judge(
       2. phase_count >= max_per_phase       → 当前节点（澄清点）到顶
     phase 仅用于日志记录，实际上限由调用方按 pipeline/Qa 分档计算后传入 max_per_phase。
 
-    注（v2/R1）：already_clarified 历史守卫已废弃——同一请求内 judge 只执行一次
-    （澄清即中断图），不存在"同一轮内重复追问"；而"上一轮已澄清、本轮无 resume"
-    的请求按 D2 语义是新提问，应允许澄清（由 D2 的 reset + 两层上限约束滥用）。
-    防重复追问的职责改由原子占位 try_incr（R3）承担。
+    同一请求内 judge 只执行一次（澄清即中断图），不存在"同一轮内重复追问"；而
+    "上一轮已澄清、本轮无 resume"的请求按 D2 语义是新提问，应允许澄清（由 D2
+    的 reset + 两层上限约束滥用）。防重复追问由原子占位 try_incr（R3）承担。
 
     注（v3/R6）：会话内指代查询（「上面说的什么」等）在 query_too_short 之后、
     LLM 判定之前直接跳过——答案在对话历史里，澄清毫无意义。
@@ -864,7 +863,7 @@ async def judge_need_clarification(
       • max_total_per_stream=5：同一 Stream（clarify_session_id 相同链路）内最多 5 次
       • max_per_phase=3：Simple QA "qa" 节点内最多 3 次；DAG 各节点传 2
 
-    is_resume（v2/D1-D3）：resume 请求标记，用于日志/审计（守卫已废弃，见 _should_skip_judge 注）。
+    is_resume（v2/D1-D3）：resume 请求标记，用于日志/审计。
     supplement（v2/D1-D3）：用户对上次澄清的补充答案，喂给判定器，防止
       resume 用同一 query 再 judge 时对同一歧义反复追问。
     history（v2/R5）：最近几轮对话会压缩成简短摘要拼进判定 prompt，
@@ -1016,7 +1015,7 @@ async def judge_dag_clarification(
       • max_total_per_stream=5：同一 Stream 内最多 5 次总澄清
       • max_per_phase=2：Plan / Reflect / Synthesize 各节点分别最多 2 次（Simple QA 用 3）
 
-    is_resume（v2/D1-D3）：resume 重跑标记，用于日志/审计（守卫已废弃，见 _should_skip_judge 注）。
+    is_resume（v2/D1-D3）：resume 重跑标记，用于日志/审计。
     supplement（v2/D1-D3）：用户对上次澄清的补充答案，喂给判定器，防止对同一歧义反复追问。
     history（v2/R5）：最近几轮对话压缩进判定 prompt，让 judge 感知已澄清内容与用户回答。
 

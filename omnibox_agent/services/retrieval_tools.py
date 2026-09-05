@@ -188,6 +188,73 @@ async def _exec_semantic_search(args: dict, context: dict | None) -> str:
     return text
 
 
+async def _exec_comment_search(args: dict, context: dict | None) -> str:
+    """评论向量补检：以改写词在收藏评论向量中检索（正文未命中时优先），
+    命中以 is_comment_match 标记并入合并池（组件化规格 §3.2，承接原
+    _retrieve_comments_fallback 语义；收口层规则不变：comment-only 最高 sparse）。"""
+    c = context or {}
+    query = str(args.get("query") or "").strip()
+    canonical = {"query": query}
+    qu = _inherit_qu(c["base_qu"], query)
+    hit = _cache_lookup(c, "comment_search", canonical, qu)
+    if hit is not None:
+        c["sink"].update(hit)
+        return hit.get("text") or "命中（缓存）"
+
+    from omnibox_agent.agent.loop import run_blocking
+    from omnibox_agent.services.vector_search import vector_search
+    from omnibox_agent.services.filter_utils import max_pool_by_note_id
+    from omnibox_agent.services.retrieval_store import get_content_by_ids
+
+    user_id = c.get("user_id", "")
+    account_ids = c.get("account_ids") or []
+    platform = getattr(qu, "platform", None)
+    ri = c.get("request_input") or {}
+    favorite_only = bool(ri.get("favorite_only", True))
+    try:
+        results = await run_blocking(
+            vector_search,
+            query=query, user_id=user_id, n_results=20,
+            platform=platform, favorite_only=favorite_only,
+            vec_types=["comments"],
+        )
+    except Exception as e:  # noqa: BLE001 —— 检索失败 → isError 反馈
+        c["sink"] = {"type": "error", "message": f"comment_search 执行失败：{str(e)[:200]}"}
+        return "评论向量检索失败"
+    if not results:
+        value = {"type": "candidates", "items": [],
+                 "text": "评论向量未命中收藏内容。"}
+        _cache_store(c, "comment_search", canonical, qu, value)
+        c["sink"].update(value)
+        return value["text"]
+
+    items = await run_blocking(max_pool_by_note_id, results, keep_top=20)
+    for it in items:
+        it["is_comment_match"] = True
+    top_ids = [d.get("content_id") for d in items if d.get("content_id")]
+    if top_ids:
+        try:
+            details = await run_blocking(get_content_by_ids, top_ids, account_ids)
+            content_map = {dd.get("id"): dd for dd in details}
+            for it in items:
+                _cid = it.get("content_id")
+                detail = content_map.get(_cid)
+                if detail is None and isinstance(_cid, str) and _cid.isdigit():
+                    detail = content_map.get(int(_cid))
+                if detail:
+                    summary = detail.get("summary", "") or ""
+                    it.setdefault("summary", summary)
+                    it.setdefault("content", summary)
+        except Exception:  # noqa: BLE001 —— 详情富化 best-effort
+            pass
+    text = (f"评论向量命中 {len(items)} 条：\n{_items_text(items)}" if items
+            else "评论向量未命中收藏内容。")
+    value = {"type": "candidates", "items": items, "text": text}
+    _cache_store(c, "comment_search", canonical, qu, value)
+    c["sink"].update(value)
+    return text
+
+
 async def _exec_filtered_search(args: dict, context: dict | None) -> str:
     c = context or {}
     base_qu = c["base_qu"]
@@ -479,6 +546,20 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
         "prompt": "expand_related(anchor_content_id)："
                   "以指定内容为锚点扩展相关内容（批内强制串行）",
     },
+    "comment_search": {
+        "executor": _exec_comment_search,
+        "serial": False,
+        "phases": {"creative"},   # 组件化 §3.2：DAG 专用（QA 协议原文案不变，QA-②）
+        "description": "评论向量补检：以改写词在收藏评论向量中检索，命中标记为评论匹配素材",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "改写后的检索词"},
+            },
+            "required": ["query"],
+        },
+        "prompt": "comment_search(query)：评论向量补检（正文未命中时优先使用）",
+    },
 }
 
 
@@ -503,8 +584,25 @@ def get_shared_governance():
     return _governance
 
 
-def get_tool_registry() -> dict[str, AgentTool]:
-    """白名单注册表：只有注册进本表的工具才对模型暴露（§20 #6）。"""
+def _tool_names_for_phase(phase: str | None) -> list[str]:
+    """按 phase 过滤工具名：spec 未声明 phases 视为通用工具（所有 phase 可见）；
+    phase=None/空 = QA 通用集（与升级前历史全量一致，QA-②：不含 creative-only 工具）。"""
+    if not phase:
+        phase = "qa"
+    out: list[str] = []
+    for name, spec in TOOL_SPECS.items():
+        phases = spec.get("phases")
+        if phases is None or phase in phases:
+            out.append(name)
+    return out
+
+
+def get_tool_registry(phase: str | None = None) -> dict[str, AgentTool]:
+    """白名单注册表：只有注册进本表的工具才对模型暴露（§20 #6）。
+
+    phase=None → 全量注册表（既有调用方零变化）；phase 给定 → 只返回该
+    phase 暴露清单（组件化规格 §3.2 phase 级暴露）。
+    """
     global _registry
     if _registry is None:
         _registry = {
@@ -522,13 +620,19 @@ def get_tool_registry() -> dict[str, AgentTool]:
             )
             for name, spec in TOOL_SPECS.items()
         }
-    return _registry
+    names = _tool_names_for_phase(phase)
+    return {n: _registry[n] for n in names if n in _registry}
 
 
 def tool_is_serial(name: str) -> bool:
     return bool(TOOL_SPECS.get(name, {}).get("serial"))
 
 
-def tool_protocol_text() -> str:
-    """决策模型 prompt 的工具清单（§18 协议）。"""
-    return "\n".join(f"- {spec['prompt']}" for spec in TOOL_SPECS.values())
+def tool_protocol_text(phase: str | None = None) -> str:
+    """决策模型 prompt 的工具清单（§18 协议）。
+
+    phase=None / 'qa' 与升级前全量 join 逐字节一致（QA-② 守门：同顺序、
+    同文案、同分隔符）；phase 给定只渲染该 phase 暴露清单（规格 §3.1/§3.2）。
+    """
+    names = _tool_names_for_phase(phase)
+    return chr(10).join(f"- {TOOL_SPECS[n]['prompt']}" for n in names)

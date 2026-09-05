@@ -7,10 +7,9 @@ Core functions:
   - ingest_note(): Main entry point (concurrent image parse + video fire-and-forget)
 
 Concurrency safety (v4.0 P1-4 fix):
-  All three write paths share the same per-note lock:
+  Both write paths share the same per-note lock:
     1. Ingestion sync path (ingest_note)
     2. Background video worker (video_enrichment_worker)
-    3. Query-time on-demand re-parse（v4.2 起该 fallback 已随 Gate 门控移除）
   The lock wraps the full load→mark→collect→store cycle in reindex_note.
   Expensive operations (summary LLM) happen OUTSIDE the lock.
 """
@@ -527,55 +526,6 @@ def _parse_task_id(result: str) -> str | None:
         if result and not result.startswith("[") and len(result) < 100:
             return result
     return None
-
-
-# ── Query-time on-demand image re-parse ─────────────────────────────────
-
-async def parse_and_reindex(
-    notes: list[NoteRecord],
-    max_images: int = 6,
-) -> int:
-    """Query-time fallback: parse unparsed images and reindex.
-
-    v4.1 Section 5.2:
-      - Only images (video is async, can't wait in query path)
-      - Shared per-note lock via reindex_note (concurrent-safe with worker)
-      - Image count cap (default 6, semaphore=3 → ≤2 batches)
-      - Results written back to index (closed loop, not just in-context)
-
-    Args:
-        notes: Notes with unparsed images
-        max_images: Maximum images to parse
-
-    Returns:
-        Number of images successfully parsed
-    """
-    # Collect unparsed images, capped
-    all_images: list[ImageRef] = []
-    for note in notes:
-        all_images.extend(note.unparsed_images())
-    all_images = all_images[:max_images]
-
-    if not all_images:
-        return 0
-
-    # Parse concurrently
-    results = await asyncio.gather(*[
-        parse_one_image(img, img.note_id)
-        for img in all_images
-    ])
-
-    # Group by note_id and reindex
-    from collections import defaultdict
-    by_note: dict[str, list[str]] = defaultdict(list)
-    for img, result in zip(all_images, results):
-        if result:
-            by_note[img.note_id].append(result)
-
-    for note_id, summaries in by_note.items():
-        await reindex_note(note_id, summaries)
-
-    return sum(1 for r in results if r)
 
 
 # ═══════════════════════════════════════════════════════════════════════

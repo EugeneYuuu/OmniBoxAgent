@@ -3,15 +3,6 @@
 Core flow:
   Query Understanding -> Structured Filtering -> Vector Search (embedding)
   -> RRF Scoring (tag boost + freshness) -> Prompt Assembly
-
-v4.1 flow fix: retrieval is driven by vector search only. The FULLTEXT / LIKE /
-recent channels were removed from the flow because they produced keyword-gated
-statistics (total_count / platform_dist) that contradicted the vector recall
-(e.g. "共找到 0 条" while 58 items were shown). Statistics are now derived
-from the actual fused result set so the generator always sees consistent numbers.
-
-Non-streaming answer generation (handle_ask) was removed: 生产路径全流式，
-最终回答由 stream_qa_pipeline / stream_chat 逐 token 输出。
 """
 
 import json
@@ -275,10 +266,23 @@ def retrieve_candidates(
     except Exception as e:
         log.warning("Vector search failed: %s", e)
 
-    # RRF scoring (vector-only; the BM25 channel was removed from the flow)
+    # ── BM25 补召回通道（实验性，RRF_BM25_ENABLED 默认关）──
+    # 独立于向量召回，对用户全文做词频检索，捞向量池外/弱召回的关键词精确命中；
+    # 只作补召回：由收口层 rerank 门槛把关 + baseline 锚定不抬高组合分截断线。
+    bm25_results: list[dict] = []
+    if cfg.rrf_bm25_enabled and account_ids:
+        try:
+            from omnibox_agent.services.bm25_search import bm25_search, load_corpus
+            corpus = load_corpus(request_input.get("user_id", ""), account_ids)
+            bm25_results = bm25_search(search_query, corpus, top_n=cfg.rrf_bm25_top_n)
+            log.info("bm25 supplement: %d hits (enabled)", len(bm25_results))
+        except Exception as e:
+            log.warning("bm25 supplement skipped: %r", e)
+
+    # RRF scoring（向量 + 评论 + 可选 BM25 补召回通道一并融合）
     fused = _rrf_fusion(
         vector_results=vector_results,
-        bm25_results=[],
+        bm25_results=bm25_results,
         comment_results=comment_results,
         qu_tags=qu_result.tags,
         k=cfg.rrf_k,
@@ -290,6 +294,22 @@ def retrieve_candidates(
         has_time_range=time_start is not None,
         is_exist_check=qu_result.intent == Intent.EXIST_CHECK,
     )
+
+    # baseline（无 BM25）融合：供收口层锚定截断线——BM25 只补召回、不抬高 cut_line。
+    baseline_rrf: dict[str, float] = {}
+    if bm25_results:
+        _base = _rrf_fusion(
+            vector_results=vector_results,
+            bm25_results=[],
+            comment_results=comment_results,
+            qu_tags=qu_result.tags,
+            k=cfg.rrf_k, vector_weight=cfg.rrf_vector_weight,
+            bm25_weight=cfg.rrf_bm25_weight, comment_weight=cfg.rrf_comment_weight,
+            tag_boost_factor=cfg.tag_boost_factor, freshness_lambda=cfg.freshness_lambda,
+            has_time_range=time_start is not None,
+            is_exist_check=qu_result.intent == Intent.EXIST_CHECK,
+        )
+        baseline_rrf = {str(it["content_id"]): float(it.get("rrf_score", 0.0)) for it in _base}
 
     # §12.2 长期记忆 RRF 软加权：post-fusion reweight——命中偏好平台/标签的
     # 条目 rrf_score × 1.1（±10% 软加权，不硬过滤；不动 _rrf_fusion 本体）。
@@ -349,6 +369,10 @@ def retrieve_candidates(
         "time_listing": time_listing,
         "total_count": total_count,
         "limit_count": limit_count,
+        # BM25 补召回护栏所需的来源标记 + 无 BM25 基线 rrf（见 retrieve_pipeline 收口）
+        "vec_ids": {str(it.get("content_id")) for it in vector_results},
+        "bm25_ids": {str(it.get("content_id")) for it in bm25_results},
+        "baseline_rrf": baseline_rrf,
     })
 
 
@@ -363,12 +387,6 @@ def retrieve_pipeline(
     Called by creative_solver（legacy 入口，行为逐字节保留）；
     QA 主路径 P0 起改走「候选层 → 检索循环 → 收口层」（§4/§6），
     多维度初始候选 P1 起走 retrieve_many（§15）。
-
-    v4.1 flow fix: retrieval is driven by vector search (embedding) only.
-    FULLTEXT / LIKE / recent channels are removed from the flow — they produced
-    keyword-gated statistics that contradicted the vector recall. total_count /
-    platform_dist are now derived from the fused result set, so the generator
-    always sees numbers consistent with the items it is given.
     """
     if cfg is None:
         cfg = get_config().retrieval
@@ -428,6 +446,25 @@ def retrieve_pipeline(
                     # rerank_score 降序，此处重排为 combo 降序——后续
                     # fit_budget / finalize 均按 combo 收口，口径一致。
                     ordered.sort(key=combo_score, reverse=True)
+                    # ── BM25 补召回护栏 G1：BM25-only 新候选需 rerank ≥ floor ──
+                    # 只对「BM25 召回、向量未召回」的条目设语义门槛；向量命中条目
+                    # 已有 embedding 语义背书，不设此门槛。
+                    _vec_ids = {str(x) for x in (pool.recall_meta.get("vec_ids") or [])}
+                    _bm25_ids = {str(x) for x in (pool.recall_meta.get("bm25_ids") or [])}
+                    _floor = float(cfg.rrf_bm25_rerank_floor)
+                    if _bm25_ids and _floor > 0:
+                        _pre = len(ordered)
+                        ordered = [
+                            it for it in ordered
+                            if not (
+                                str(it["content_id"]) in _bm25_ids
+                                and str(it["content_id"]) not in _vec_ids
+                                and float(it.get("rerank_score", 0.0) or 0.0) < _floor
+                            )
+                        ]
+                        if len(ordered) < _pre:
+                            log.info("bm25 rerank-floor %.2f dropped %d/%d",
+                                     _floor, _pre - len(ordered), _pre)
                     # content_id 统一 str 化后再建集合：Chroma metadata 为 str、
                     # _extract_content_id 兜底为 int，混型会让 ordered_ids 集合与
                     # rest 里的 content_id 无法 match，导致 ordered 里的条目被
@@ -449,8 +486,21 @@ def retrieve_pipeline(
                         # 低置信追加回来（rest 全是 combo<阈值 的）。
                         # 但 fused 里的评论命中未参与精排（cands 已过滤），
                         # 必须保留附尾（评论附尾不变量），否则被整体丢弃。
+                        # ── 护栏 G2：截断线锚定「无 BM25」基线 max ──
+                        # BM25 抬 top 会把 cut_line 顶高、误杀只命中向量的边缘条目；
+                        # 用无 BM25 的 baseline rrf 重算 anchor，BM25 只补召回不抬线。
+                        _baseline_rrf = pool.recall_meta.get("baseline_rrf") or {}
+                        _anchor = None
+                        if _bm25_ids and _baseline_rrf:
+                            _vals = [
+                                float(_baseline_rrf.get(str(it["content_id"]),
+                                       float(it.get("rrf_score", 0.0) or 0.0)))
+                                * float(it.get("rerank_score", 0.0) or 0.0)
+                                for it in ordered if str(it["content_id"]) in _vec_ids
+                            ]
+                            _anchor = max(_vals) if _vals else None
                         ordered, _dropped = filter_by_combo_cutoff(
-                            ordered, cutoff, label="pipeline")
+                            ordered, cutoff, label="pipeline", max_override=_anchor)
                         if _dropped:
                             log.info("retrieve_pipeline combo cutoff %.2f dropped %d/%d",
                                      cutoff, _dropped, _dropped + len(ordered))
@@ -465,8 +515,8 @@ def retrieve_pipeline(
                 except Exception as e:
                     log.warning("rerank fallback to RRF order: %s", e)
                     # 降级可观测（设计 §4.10：禁止静默吞异常）；fused 保持原 rrf 顺序
-                    from omnibox_agent.core.trace_recorder import trace_event
-                    trace_event("qa.rerank_fallback", phase="qa",
+                    from omnibox_agent.agent.events import emit_trace
+                    emit_trace("qa.rerank_fallback", phase="qa",
                                 data={"reason": str(e)[:200]})
 
     # Statistics derived from the fused set (consistent with what is shown).
@@ -490,15 +540,13 @@ def retrieve_pipeline(
     content_details = get_content_by_ids(top_ids, account_ids)
     content_map = {c["id"]: c for c in content_details}
 
-    # Enrich fused items with summary text so the CRAG gate / refinement can
-    # judge on real content. Fused dicts only carry `title` by default, so the
-    # gate would otherwise see empty bodies and mis-judge everything. 同时为
-    # Chroma document 缺失的条目补 summary 兜底（见 _enrich_fused_items）。
+    # Enrich fused items with summary text：为 Chroma document 缺失的条目补
+    # summary 兜底（见 _enrich_fused_items）。
     _enrich_fused_items(top_n, content_map)
 
     # Ask 追踪：检索完成（§4.2 qa.retrieve）—— 记录命中数
-    from omnibox_agent.core.trace_recorder import trace_event
-    trace_event("qa.retrieve", phase="qa",
+    from omnibox_agent.agent.events import emit_trace
+    emit_trace("qa.retrieve", phase="qa",
                 data={
                     "rewritten_query": (getattr(qu_result, "rewritten_query", None) or "")[:200]
                                      if qu_result else "",
@@ -549,6 +597,7 @@ def filter_by_combo_cutoff(
     cutoff: float = 0.0,
     *,
     label: str = "",
+    max_override: float | None = None,
 ) -> tuple[list[dict], int]:
     """按组合分相对截断（用户决策 2026-09-07，替代绝对阈值）。
 
@@ -568,15 +617,17 @@ def filter_by_combo_cutoff(
     if not items or cutoff <= 0:
         return items, 0
     _rerank_score_histogram(items, label or "filter")
-    max_combo = max(combo_score(it) for it in items)
+    # max_override：BM25 补召回护栏 G2 用「无 BM25 基线」锚定截断线，
+    # 使 BM25 命中只补召回、不抬高 cut_line（缺省时按原逻辑取当前 max）。
+    max_combo = max_override if max_override is not None else max(combo_score(it) for it in items)
     if max_combo <= 0:
         return items, 0
     cut_line = max_combo * cutoff
     kept = [it for it in items if combo_score(it) >= cut_line]
     dropped = len(items) - len(kept)
     if dropped and label:
-        from omnibox_agent.core.trace_recorder import trace_event
-        trace_event("qa.combo_cutoff", phase="qa",
+        from omnibox_agent.agent.events import emit_trace
+        emit_trace("qa.combo_cutoff", phase="qa",
                     data={"cutoff": cutoff, "max_combo": round(max_combo, 6),
                           "cut_line": round(cut_line, 6),
                           "kept": len(kept), "dropped": dropped, "label": label})
@@ -634,6 +685,10 @@ def finalize_retrieval(
     initial_total_count: int | None = None,
     eff_top_n: int | None = None,
     user_id: str = "",
+    fit_budget_field: str | None = None,
+    top_k_complete: int | None = None,
+    est_keys: Any = None,
+    est_max_chars: int | None = None,
 ) -> RetrievalOutput:
     """最终收口层（§4）：跨轮/跨查询候选 → effective RetrievalOutput。
 
@@ -708,8 +763,8 @@ def finalize_retrieval(
                                    if str(it["content_id"]) not in ordered_ids]
         except Exception as e:
             log.warning("finalize rerank fallback to unified order: %s", e)
-            from omnibox_agent.core.trace_recorder import trace_event
-            trace_event("qa.rerank_fallback", phase="qa",
+            from omnibox_agent.agent.events import emit_trace
+            emit_trace("qa.rerank_fallback", phase="qa",
                         data={"reason": str(e)[:200], "stage": "finalize"})
             mains = _merge_order_without_rerank(
                 mains, retrieval_cfg.rrf_k, semantic=True)
@@ -755,19 +810,30 @@ def finalize_retrieval(
 
     # 6. 唯一一次 fit_budget（从 RetrieveStep 迁入；预算选择与现状语义一致，
     #    失败保留全量——与现状 fail-open 一致）
-    if not original_qu.explicit_limit or want_classify:
+    if fit_budget_field is not None:
+        # 组件化（规格 §3.3）：调用方注入预算档（DAG 用 creative_context_token_budget）；
+        # QA 不传 → 走下方现状选择逻辑，逐字节不变。
+        budget = int(getattr(generation_cfg, fit_budget_field))
+    elif not original_qu.explicit_limit or want_classify:
         budget = generation_cfg.unbounded_context_token_budget
     else:
         budget = generation_cfg.context_token_budget
     try:
         from omnibox_agent.services.quality_gate import fit_budget
-        final_items = fit_budget(final_items, budget)
+        _fit_kwargs: dict = {}
+        if top_k_complete is not None:
+            _fit_kwargs["top_k_complete"] = int(top_k_complete)
+        if est_keys is not None:
+            _fit_kwargs["est_keys"] = tuple(est_keys)
+        if est_max_chars is not None:
+            _fit_kwargs["est_max_chars"] = int(est_max_chars)
+        final_items = fit_budget(final_items, budget, **_fit_kwargs)
     except Exception as e:
         log.warning("finalize fit_budget failed (keep full): %s", e)
 
     # Ask 追踪：检索完成（与现状 qa.retrieve 同口径）
-    from omnibox_agent.core.trace_recorder import trace_event
-    trace_event("qa.retrieve", phase="qa",
+    from omnibox_agent.agent.events import emit_trace
+    emit_trace("qa.retrieve", phase="qa",
                 data={
                     "rewritten_query": (getattr(original_qu, "rewritten_query", None) or "")[:200],
                     "hit_count": len(final_items),

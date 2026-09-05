@@ -1,4 +1,4 @@
-"""LangGraph QA subgraph: 流式 QA 编排（Parse→Guard→Retrieve→Reason→Act→done）.
+"""LangGraph QA subgraph: 流式 QA 编排（Parse→Retrieve→Skill→Reason→Act→Build）.
 
 节点经 progress_cb/references_cb/token_cb 实时产出 NDJSON 事件，
 clarify/error/done 事件在 stream_qa_pipeline handler 组装。
@@ -6,7 +6,7 @@ clarify/error/done 事件在 stream_qa_pipeline handler 组装。
 Design notes (see docs/omnibox-agent-langchain-langgraph-migration.md §4):
   - GraphState 是 TypedDict，包装 mutable AgentContext + 流式回调。
   - 非 critical 降级在节点内 try/except 处理，LangGraph 只管状态流转。
-  - Critical abort (GuardStep → PipelineAborted) 由 run_qa_graph 捕获写入 error。
+  - Critical abort（guard 前置无账号 → PipelineAborted）由 run_qa_graph 捕获写入 error。
   - 无 checkpoint saver：澄清用 ClarifySignal 中断，State 不需序列化。
 """
 
@@ -20,7 +20,6 @@ from typing import Any, TypedDict
 from langgraph.graph import END, StateGraph
 
 from omnibox_agent.app.qa.steps import (
-    GuardStep,
     ParseStep,
     ReasonStep,
     RetrieveStep,
@@ -127,19 +126,10 @@ async def parse_node(state: GraphState) -> GraphState:
     return state
 
 
-async def guard_node(state: GraphState) -> GraphState:
-    await _progress(state, "checking", "正在校验权限...")
-    await _run_step(state["ctx"], GuardStep(), "GuardStep")
-    return state
-
-
 async def retrieve_node(state: GraphState) -> GraphState:
     await _progress(state, "retrieving", "正在检索你的收藏内容...")
     await _run_step(state["ctx"], RetrieveStep(config=get_config()), "RetrieveStep")
-    # v4.2: GateStep 已移除（judge/CRAG 延迟收益比不划算，预算收口迁入
-    # RetrieveStep 的 fit_budget），但保留 filtering 进度事件，维持前端
-    # "检索→筛选→回答"的连贯进度反馈（fit_budget 收口 + 精排排序在此
-    # 阶段完成，提示文案与删除前一致）。
+    # 保留 filtering 进度事件，维持前端"检索→筛选→回答"的连贯进度反馈。
     await _progress(state, "filtering", "正在筛选相关内容...")
     ref_cb = state.get("references_cb")
     if ref_cb is not None:
@@ -245,8 +235,7 @@ async def act_node(state: GraphState) -> GraphState:
             await emit_event("node_done", phase="qa", node="ActStep", ok=True)
             return state
 
-        # 原路径：直接生成。补充检索已由 RetrieveStep 的有界检索循环完成
-        # （三期 P0：旧反射式补检轮移除，作答上下文 = 收口后 effective）。
+        # 原路径：直接生成。补充检索已由 RetrieveStep 的有界检索循环完成。
         # 思考已统一关闭（no_thinking=True），reasoning_cb 保留通道、现零帧。
         async for token in stream_chat(
             append_suggestions_instruction(messages),
@@ -779,14 +768,13 @@ _graph_cache: Any | None = None
 
 
 def build_qa_graph(config: Config | None = None) -> Any:
-    """Build the QA subgraph: Parse→Guard→Retrieve→Gate→Reason→Act→Build."""
+    """Build the QA subgraph: Parse→Retrieve→Skill→Reason→Act→Build."""
     global _graph_cache
     if _graph_cache is not None:
         return _graph_cache
 
     g = StateGraph(GraphState)
     g.add_node("parse", parse_node)
-    g.add_node("guard", guard_node)
     g.add_node("retrieve", retrieve_node)
     g.add_node("skill", skill_node)
     g.add_node("reason", reason_node)
@@ -794,8 +782,7 @@ def build_qa_graph(config: Config | None = None) -> Any:
     g.add_node("build", build_node)
 
     g.set_entry_point("parse")
-    g.add_edge("parse", "guard")
-    g.add_edge("guard", "retrieve")
+    g.add_edge("parse", "retrieve")
     g.add_edge("retrieve", "skill")
     g.add_edge("skill", "reason")
     g.add_edge("reason", "act")
@@ -818,7 +805,7 @@ async def run_qa_graph(
     skill_manager: Any | None = None,
     reasoning_cb: Any | None = None,
 ) -> AgentContext:
-    """Run the QA subgraph: Parse→Guard→Retrieve→Gate→Reason→Act(流式)→done.
+    """Run the QA subgraph: Parse→Retrieve→Skill→Reason→Act→Build(流式)→done.
 
     节点经 progress_cb/references_cb/token_cb/reasoning_cb 实时产出
     thinking/references/token/reasoning 事件。clarify/error/done 事件在
@@ -842,6 +829,22 @@ async def run_qa_graph(
         "reasoning_cb": reasoning_cb,
     }
     try:
+        # 统一鉴权（前移自 GuardStep）：路由层已解析并注入 account_ids，此处仅做
+        # 回退解析（旁路调用方未注入）+ 空账号 critical 中止 + 写 guard artifact。
+        account_ids = ctx.input.get("account_ids")
+        if account_ids is None:
+            from omnibox_agent.agent.loop import run_blocking
+            from omnibox_agent.services.retrieval_store import get_account_ids
+            account_ids = await run_blocking(get_account_ids, ctx.input.get("user_id", ""))
+        account_ids = account_ids or []
+        if progress_cb is not None:
+            try:
+                await progress_cb("checking", "正在校验权限...")
+            except Exception:
+                pass
+        if not account_ids:
+            raise PipelineAborted("No authorized accounts", code="guard")
+        ctx.artifacts["guard"] = {"account_ids": account_ids}
         await graph.ainvoke(initial)
     except PipelineAborted as e:
         ctx.artifacts["error"] = {"code": e.code, "message": str(e)}

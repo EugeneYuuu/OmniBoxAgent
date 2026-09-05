@@ -24,7 +24,6 @@ from typing import Any
 from omnibox_agent.core.config import get_config
 from omnibox_agent.models.note import SubTask, SubResult, SubTaskOverride
 from omnibox_agent.services.llm_service import stream_chat
-from omnibox_agent.services.quality_gate import fit_budget
 from omnibox_agent.services.filter_utils import max_pool_by_note_id
 from omnibox_agent.services.creative_planner import parse_produces_block
 
@@ -71,7 +70,6 @@ async def sub_agent_solve(
     """Execute one sub-task: retrieve → budget fit → generate → write produces.
 
     §9.3: Records dep_snapshot for cascade failure detection.
-    v4.2: gate（LLM judge）+ CRAG 精炼已移除，检索相关性由 rerank 精排保证。
 
     Args:
         task: The SubTask to execute
@@ -121,54 +119,16 @@ async def sub_agent_solve(
         await _emit_step(reasoning_cb, "task",
                          f"▸ 检索「{query[:40]}」命中 {len(docs)} 条")
 
-    # 1b. Comment vector fallback — when main+media retrieval is empty,
-    # search comment vectors to find content whose comments discuss the
-    # query topic. This catches cases where the post itself doesn't match
-    # but the comments contain relevant info (e.g. a general food post
-    # whose comments mention specific Shanghai dishes).
-    # （复用分支已带上一轮检索后的 relevant，命中数 ≥0，无需回退）
-    if not docs and reuse_retrieval is None:
-        comment_retrieval = await _retrieve_comments_fallback(task, query, ctx)
-        if comment_retrieval.fused_items:
-            log.info("sub_agent_solve[%s]: comment fallback found %d docs",
-                     task.id, len(comment_retrieval.fused_items))
-            docs = comment_retrieval.fused_items
-            # 思考面板：正文检索为空，评论向量回退命中
-            await _emit_step(reasoning_cb, "task",
-                             f"▸ 正文未命中，评论补充检索命中 {len(docs)} 条")
-            # RetrievalOutput（含 content_map）供下游 fit_budget 收口、
-            # prompt 构建与 Agent-Reach 工具循环的候选池解析
-            retrieval = comment_retrieval
+    # 评论向量兜底已并入 _retrieve_for_subtask 确定性前置：正文空 → 代码直发
+    # comment_search，命中并入初始候选池（_loop_round=0）；复用分支天然已带
+    # 上一轮收口后的 relevant。此处不再需要独立 comment fallback 分支。
 
-    # 评论补充（评论文字预取注入）已删除：即将由 Agent ReAct 在 LLM 调用时
-    # 实时爬取收藏内容评论，不再在此预取 DB 评论。
-
-    # 2. v4.2: Gate 已移除（LLM judge 延迟收益比不划算，相关性由检索
-    #    rerank 精排保证，且 DAG 从不消费 gate 返回的 rewrite/re-retrieve
-    #    decision——fallback 链在此本就是死代码）。直接取检索结果，
-    #    保留 fit_budget 收口（见下一步）。
+    # 2. fit_budget 收口现由 _retrieve_for_subtask 内 finalize_retrieval 唯一执行
+    #    （注入 creative 参数：creative_context_token_budget + top_k_complete=15 +
+    #    est_keys=真实注入文本 + est_max_chars=1800，防 298 源超发）。
+    #    retrieval.fused_items 即收口后 relevant，不再二次 fit。
     if reuse_retrieval is None:
         relevant = retrieval.fused_items if retrieval else []
-
-    # 3. Budget fit（v4.2: CRAG 精炼已移除，保留 token 预算收口；参数
-    #    creative_context_token_budget(15000) + top_k_complete=15 不动，
-    #    保证前 15 条完整注入、不碰 simple QA 的 context_token_budget(3000)）
-    #    est_keys 传真实注入文本（document→...→title、每条按 _build_section_prompt
-    #    的 body[:1800] 对齐）——v4.2 修复：默认按 summary/title 估算在检索详情
-    #    summary 缺失时会失效，254 条粗召回（unbounded 全量）全部通过 fit_budget
-    #    进入 relevant → sources 数百条 + solve 上下文超发（298 引用源案例根因）。
-    #    复用分支跳过 fit（缓存存的就是 fit 后的 relevant，逐字节一致）。
-    if reuse_retrieval is None:
-        try:
-            budget = cfg.generation.creative_context_token_budget
-            relevant = fit_budget(
-                relevant, budget, top_k_complete=15,
-                est_keys=("document", "media_text", "main_text",
-                          "summary", "content", "title"),
-                est_max_chars=1800,
-            )
-        except Exception as e:
-            log.warning("sub_agent_solve[%s]: fit_budget failed: %s", task.id, e)
         # 写回缓存：同任务后续 replan（query 未变）/ stale rerun 复用，
         # 避免「两次一样 query 的检索」零信息增益重跑。
         try:
@@ -316,7 +276,7 @@ async def sub_agent_solve(
             shared_state[key] = produces_data[key]
             log.debug("sub_agent_solve[%s]: wrote produces %s=%s", task.id, key, produces_data[key])
 
-    # 8. Compute confidence（v4.2: gate 已移除，无 gate_degraded 降级源）
+    # 8. Compute confidence
     confidence = "normal"
 
     # 思考面板：子任务完成（node.done 过程可视化）
@@ -380,8 +340,8 @@ async def _solve_agent_reach_loop(
         执行器 _retrieval_artifacts 读取位）——run_agent_reach_tool /
         pre_validate_agent_reach_tool 零改动；
       - 预算用 Agent-Reach 专属请求级预算（ensure_agent_reach_budget，
-        挂 ctx.artifacts["agent_reach_budget"]，跨子任务共享；原共享
-        dag_budget 默认 1 次动作，多发工具轮被直接饿死）。
+        挂 ctx.artifacts["agent_reach_budget"]，跨子任务共享；DAG 收藏检索
+        工具轮走检索循环的 RequestToolBudget / 请求级共享轮次池，互不干扰）。
 
     铁律由执行器②段硬校验：池外 content_id / 空池直接拒绝（错误 tool
     message 回喂）；空任务（零命中）在 step 5 前早退，结构性不进入本循环。
@@ -670,6 +630,8 @@ async def solve_phase(
 
     variants = [t for t in plan_tasks if t.type == "retrieval_variant"]
     sections = [t for t in plan_tasks if t.type == "section"]
+    # 每子任务本地上限 = 共享池 ÷ section 数（均匀），共享池仍为总闸门（2026-09-04）
+    ctx.artifacts["dag_subtask_total"] = max(1, len(sections))
 
     # Variant group: shared retrieval → background pool
     if variants and not ctx.flags.get("variant_pool_done"):
@@ -845,16 +807,90 @@ def _deps_permanently_missing(
 
 # ── Helpers ─────────────────────────────────────────────────────────────
 
+DAG_DECISION_SYSTEM = (
+    "你是创意写作子任务的素材补检决策器。判断当前候选素材是否足以支撑该子任务要写的内容；\n"
+    "不足则决定补充方式。工具只做收藏库内检索（换词重搜 / 评论向量补检 / 平台时间收紧），\n"
+    "不补充收藏库外信息——外部事实由作答阶段的 Agent-Reach 工具循环补充。\n"
+    "动作映射：\n"
+    "- 候选已足够支撑子任务 → stop；\n"
+    "- 素材 / 主题角度不足 → search(针对子任务主题的改写检索词)；\n"
+    "- 正文检索多次未命中或需查评论线索 → tool: comment_search(query)；\n"
+    "- 需按平台 / 时间收紧 → tool: filtered_search / temporal_search。\n"
+    "输出格式（严格遵守）：只输出一行 JSON；action 只能是 stop / search / tool / batch；\n"
+    "search 的 query 必须针对子任务主题改写，不得与已尝试检索词语义重复。\n"
+    "工具调用同理：同一工具 + 同一检索词之前已调用过的不要重复调用（无新信息），换参数/词或直接 stop。\n"
+    "可用工具：\n{tool_protocol}"
+)
+
+
+class _SharedRoundBudget:
+    """请求级共享决策轮次池（组件化规格 §3.5）：跨 DAG 子任务共池扣减。"""
+
+    __slots__ = ("max_rounds", "used")
+
+    def __init__(self, max_rounds: int):
+        self.max_rounds = int(max_rounds)
+        self.used = 0
+
+    def remaining(self) -> int:
+        return max(0, int(self.max_rounds) - int(self.used))
+
+    def consume(self, n: int = 1) -> None:
+        self.used = int(self.used) + int(n)
+
+
+def _dag_round_budget(ctx: Any) -> Any:
+    """请求级共享轮次池：上限 = retrieval_loop.request_round_budget；
+    挂 ctx.artifacts，全部子任务共池扣减。"""
+    holder = getattr(ctx, "artifacts", None) or {}
+    budget = holder.get("dag_round_budget")
+    if budget is None:
+        budget = _SharedRoundBudget(
+            max_rounds=int(get_config().retrieval_loop.request_round_budget))
+        holder["dag_round_budget"] = budget
+    return budget
+
+
+def _dag_subtask_round_cap(ctx: Any, loop_cfg: Any) -> int:
+    """每子任务本地上限 = 请求级共享池 ÷ section 数（均匀）；未记录总数则退回池大小。"""
+    _total = int(getattr(ctx, "artifacts", {}).get("dag_subtask_total", 0) or 0)
+    _pool = int(loop_cfg.request_round_budget)
+    if _total > 0:
+        return max(1, _pool // _total)
+    return _pool
+
+
 async def _retrieve_for_subtask(task: SubTask, query: str, ctx: Any):
-    """Retrieve documents for a sub-task using the retrieval pipeline."""
-    from omnibox_agent.services.ask_orchestrator import retrieve_pipeline
+    """三段式检索（组件化规格 §3.3）：粗召回 → 检索循环（多轮补检）→ finalize 收口。
+
+    粗召回经 retrieve_candidates（无详情/精排/预算）；正文空时**确定性**先发一次
+    comment_search（评论前置，不经决策、防 no_gain 短路）；随后 run_retrieval_loop
+    多轮补检（phase=creative、DAG 决策 prompt、请求级共享轮次池）；finalize_retrieval
+    收口并注入 creative fit_budget 参数（与旧 solve 内联 fit_budget 逐字节对齐）。
+    """
+    from omnibox_agent.agent.loop import run_blocking
     from omnibox_agent.models.query import QueryUnderstandingResult
     from omnibox_agent.agent.context import RetrievalOutput
-    from omnibox_agent.agent.loop import run_blocking
+    from omnibox_agent.services.ask_orchestrator import (
+        finalize_retrieval,
+        retrieve_candidates,
+    )
+    from omnibox_agent.services.retrieval_loop import (
+        build_dag_decision_context,
+        merged_items,
+        new_loop_state,
+        run_retrieval_loop,
+    )
+    from omnibox_agent.services.retrieval_tool_dispatcher import (
+        dispatch_tool_batch,
+        ensure_request_tool_budget,
+    )
 
+    cfg = get_config()
     user_id = ctx.input.get("user_id", "")
-    # 统一鉴权：account_ids 由路由层解析并注入 ctx.input（ask.py），此处直读。
     account_ids = ctx.input.get("account_ids", []) or []
+    retrieval_cfg = cfg.retrieval
+    loop_cfg = cfg.retrieval_loop
 
     qu = QueryUnderstandingResult(
         resolved_query=query,
@@ -862,114 +898,93 @@ async def _retrieve_for_subtask(task: SubTask, query: str, ctx: Any):
         keywords=query.split(),
     )
 
-    # 一致性（P2 §17.2 审查项 ④）：会话指代查询被路由层注入
-    # _conv_resolved_query，若不剥离，retrieve_pipeline/retrieve_candidates
-    # 会用旧消解词覆盖子任务 query——与补检路径（retrieval_loop /
-    # retrieve_many / P2 工具均已剥离）行为不一致。子任务 query 优先生效。
+    # 一致性（P2 §17.2 审查项 ④）：会话指代查询被路由层注入 _conv_resolved_query，
+    # 若不剥离，候选层会用旧消解词覆盖子任务 query。子任务 query 优先生效。
     ri = {"query": query, "favorite_only": True, "user_id": user_id,
-          **({"platform": task.filters.get("platform")} if task.filters.get("platform") else {})}
+          **( {"platform": task.filters.get("platform")} if task.filters.get("platform") else {})}
     ri.pop("_conv_resolved_query", None)
+
+    # 1) 粗召回（候选层）——失败 → 空输出降级（对齐旧 retrieve_pipeline fail-open）
+    pool = None
     try:
-        # 签名对齐（2026-08-30 统一模型配置重构）：retrieve_pipeline 已移除
-        # ai_config 参数（现为 qu_result/account_ids/request_input/cfg 四参），
-        # 旧五参调用（ri, {}, None）会抛 TypeError 导致每章节检索全部失败。
-        output = await run_blocking(
-            retrieve_pipeline, qu, account_ids, ri,
-        )
-        # Ask 追踪：子任务检索（§4.4 task.retrieve）
-        from omnibox_agent.core.trace_recorder import trace_event
-        trace_event("task.retrieve", phase="creative", task_id=task.id, data={
-            "task_type": task.type,
-            "query": query[:200],
-            "hit_count": len(output.fused_items) if output else 0,
-            "coverage": "full" if (output and output.fused_items) else "empty",
-        })
-        return output
+        pool = await run_blocking(
+            retrieve_candidates, qu, account_ids, ri, retrieval_cfg)
+        initial = list(pool.items or [])
     except Exception as e:
-        log.warning("retrieve_for_subtask[%s]: %s", task.id, e)
+        log.warning("retrieve_for_subtask[%s]: candidate recall failed: %s", task.id, e)
         return RetrievalOutput()
 
+    # 2) 评论确定性前置：正文空 → 代码直发 comment_search（不经决策，防 no_gain 短路）
+    if not initial:
+        try:
+            _tb = ensure_request_tool_budget(ctx.artifacts)
+            _comment_qu = (qu.model_copy(update={"platform": task.filters.get("platform")})
+                           if task.filters.get("platform") else qu)
+            _out = await dispatch_tool_batch(
+                [{"tool": "comment_search", "args": {"query": query}}],
+                base_qu=_comment_qu, account_ids=account_ids, request_input=ri,
+                retrieval_cfg=retrieval_cfg, loop_cfg=loop_cfg,
+                budget=_tb, phase="creative")
+            if _out.candidate_items:
+                initial = list(_out.candidate_items)
+        except Exception as e:  # noqa: BLE001 —— 评论前置 best-effort
+            log.warning("retrieve_for_subtask[%s]: comment pre-step failed: %s",
+                        task.id, e)
 
-async def _retrieve_comments_fallback(
-    task: SubTask,
-    query: str,
-    ctx: Any,
-) -> Any:
-    """Comment vector fallback: when main+media retrieval is empty, search
-    comment vectors to find content whose comments discuss the query topic.
-
-    This catches cases where the post itself doesn't vector-match the query
-    but the comments contain relevant information (e.g. a general food post
-    whose comments mention specific Shanghai dishes, locations, prices).
-
-    Returns:
-        RetrievalOutput（fused_items 同 retrieve_pipeline 形态，
-        content_map 为 DB 详情）；无命中时各列表为空。
-    """
-    from omnibox_agent.agent.context import RetrievalOutput
-    from omnibox_agent.services.vector_search import vector_search
-    from omnibox_agent.services.filter_utils import max_pool_by_note_id
-    from omnibox_agent.services.retrieval_store import get_content_by_ids
-    from omnibox_agent.agent.loop import run_blocking
-
-    user_id = ctx.input.get("user_id", "")
-    # 统一鉴权：account_ids 由路由层解析并注入 ctx.input（ask.py），此处直读。
-    account_ids = ctx.input.get("account_ids", []) or []
-
-    platform = task.filters.get("platform") if task.filters else None
-
+    # 3) 检索循环（门对 DAG 恒真：最小 QU 无 COUNT/时间列举，补检与否由决策 stop 决定）
+    loop_state = new_loop_state(
+        qu, initial,
+        max_additional_searches=_dag_subtask_round_cap(ctx, loop_cfg),
+        initial_total_count=int((pool.recall_meta or {}).get("total_count", 0) or 0),
+    )
+    loop_state.tool_budget = ensure_request_tool_budget(ctx.artifacts)
     try:
-        results = await run_blocking(
-            vector_search,
-            query=query,
+        await run_retrieval_loop(
+            loop_state,
+            account_ids=account_ids,
+            request_input=dict(ctx.input or {}),
+            retrieval_cfg=retrieval_cfg,
+            loop_cfg=loop_cfg,
+            decision_system=DAG_DECISION_SYSTEM,
+            phase="creative",
+            decision_ctx_builder=build_dag_decision_context,
+            round_budget=_dag_round_budget(ctx),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001 —— 循环 fail-open（对齐 QA fail-open）
+        log.warning("retrieve_for_subtask[%s]: retrieval loop failed (fail-open): %s",
+                    task.id, e)
+
+    # 4) 收口：finalize（去重 → 重排 → 截断 → 一次详情 → 一次 fit_budget）
+    #    fit_budget 注入 creative 参数（预算 12000 + top_k_complete=15 +
+    #    est_keys=真实注入文本 + est_max_chars=1800），与旧 solve 内联对齐。
+    try:
+        effective = await run_blocking(
+            finalize_retrieval,
+            merged_items(loop_state), qu, account_ids,
+            retrieval_cfg, cfg.generation,
             user_id=user_id,
-            n_results=20,
-            platform=platform,
-            favorite_only=True,
-            vec_types=["comments"],
+            fit_budget_field="creative_context_token_budget",
+            top_k_complete=15,
+            est_keys=("document", "media_text", "main_text",
+                      "summary", "content", "title"),
+            est_max_chars=1800,
         )
     except Exception as e:
-        log.warning("retrieve_comments_fallback[%s]: vector_search failed: %s", task.id, e)
-        return RetrievalOutput()
+        log.warning("retrieve_for_subtask[%s]: finalize failed (fallback merged): %s",
+                    task.id, e)
+        effective = RetrievalOutput(fused_items=list(merged_items(loop_state)))
 
-    if not results:
-        return RetrievalOutput()
-
-    # Deduplicate by note_id (content_id)
-    results = max_pool_by_note_id(results, keep_top=20)
-
-    # These notes matched ONLY via their comment vectors — mark them so the
-    # section prompt treats them as supplementary (正文未直接匹配).
-    for item in results:
-        item["is_comment_match"] = True
-
-    # Load full content details from DB (title, summary, content)
-    top_ids = [d["content_id"] for d in results if d.get("content_id")]
-    if not top_ids:
-        return RetrievalOutput()
-
-    try:
-        content_details = await run_blocking(get_content_by_ids, top_ids, account_ids)
-    except Exception as e:
-        log.warning("retrieve_comments_fallback[%s]: get_content_by_ids failed: %s", task.id, e)
-        # Return results with whatever metadata we have from ChromaDB
-        return RetrievalOutput(fused_items=results)
-
-    content_map = {c["id"]: c for c in content_details}
-
-    # Enrich results with summary/content text
-    for item in results:
-        _cid = item.get("content_id")
-        detail = content_map.get(_cid)
-        # str→int 回退（Chroma metadata content_id 为 str，MySQL id 为 int）
-        if detail is None and isinstance(_cid, str) and _cid.isdigit():
-            detail = content_map.get(int(_cid))
-        if detail:
-            summary = detail.get("summary", "") or ""
-            item.setdefault("summary", summary)
-            item.setdefault("content", summary)
-
-    return RetrievalOutput(fused_items=results, content_map=content_map)
+    # Ask 追踪：子任务检索（§4.4 task.retrieve）
+    from omnibox_agent.agent.events import emit_trace
+    emit_trace("task.retrieve", phase="creative", task_id=task.id, data={
+        "task_type": task.type,
+        "query": query[:200],
+        "hit_count": len(effective.fused_items) if effective else 0,
+        "coverage": "full" if (effective and effective.fused_items) else "empty",
+    })
+    return effective
 
 
 def _assess_coverage(docs: list[dict]) -> str:
@@ -990,12 +1005,6 @@ def _assess_coverage(docs: list[dict]) -> str:
     if len(docs) >= 1:
         return "sparse"
     return "empty"
-
-
-# ── 评论补充（评论文字预取）已删除（2026-08-30）────────────────────────────
-# 原 _supplement_docs_with_comments 在此按 sub-task 预取 DB 评论并注入
-# comments_context。即将由 Agent ReAct 在 LLM 调用时实时爬取收藏内容评论，
-# 故删除此预取路径（_build_section_prompt 中的 comments_context 渲染也已一并移除）。
 
 
 def _build_section_prompt(

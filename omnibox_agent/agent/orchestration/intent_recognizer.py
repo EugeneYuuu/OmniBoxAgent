@@ -32,6 +32,21 @@ from omnibox_agent.models.query import Intent, QueryUnderstandingResult
 log = logging.getLogger(__name__)
 
 
+async def _emit_intent(route: Any, source: str, confidence: float,
+                       needs_retrieval: bool, intent: Any, task_complexity: Any) -> None:
+    """发布意图识别结果事件（事件驱动观测；订阅方如 LogSubscriber 落日志）。"""
+    try:
+        from omnibox_agent.agent.events import current_request_id, emit
+        await emit("intent", phase="ask", request_id=current_request_id(),
+                   route=str(route), source=source, confidence=confidence,
+                   needs_retrieval=bool(needs_retrieval),
+                   intent=str(intent), task_complexity=str(task_complexity))
+    except Exception:
+        pass
+
+
+
+
 # ── 统一输出结构 ────────────────────────────────────────────────────────────
 
 @dataclass
@@ -973,6 +988,7 @@ async def recognize_intent(
             pass
         log.info("Unified intent (L1 deterministic): route=%s intent=%s",
                  l1_route.value, l1_slots.intent.value)
+        await _emit_intent(l1_route.value, "l1", 1.0, True, l1_slots.intent.value, "single")
         return UnifiedIntentResult(
             route=l1_route,
             confidence=1.0,
@@ -1004,6 +1020,9 @@ async def recognize_intent(
                  _rule_is_greeting_extended(q),
                  l2.route.value if l2 else None,
                  l2.confidence if l2 is not None else 0.0)
+        await _emit_intent("greeting", "l2_greeting",
+                            (l2.confidence if l2 is not None else 1.0),
+                            False, "greeting", "single")
         return UnifiedIntentResult(
             route=IntentRoute.GREETING,
             confidence=(l2.confidence if l2 is not None else 1.0),
@@ -1027,6 +1046,9 @@ async def recognize_intent(
             l2.route.value, l2.confidence, l2.needs_retrieval,
             l2.task_complexity, l2.needs_resolution, resolved[:40],
         )
+        await _emit_intent(l2.route.value, "l2", l2.confidence,
+                            l2.needs_retrieval,
+                            getattr(slots, "intent", None), l2.task_complexity)
         return UnifiedIntentResult(
             route=l2.route,
             confidence=l2.confidence,
@@ -1077,6 +1099,10 @@ async def recognize_intent(
                 result.clarify_type, result.route.value, result.confidence,
                 len(result.clarify_candidates or []),
             )
+            await _emit_intent(result.route.value, "l3", result.confidence,
+                               result.needs_retrieval,
+                               getattr(result.slots, "intent", None),
+                               result.task_complexity)
         else:
             log.info(
                 "Unified intent (L3): route=%s conf=%.2f needs_retrieval=%s "
@@ -1084,11 +1110,18 @@ async def recognize_intent(
                 result.route.value, result.confidence, result.needs_retrieval,
                 result.task_complexity, result.needs_resolution,
             )
+            await _emit_intent(result.route.value, "l3", result.confidence,
+                               result.needs_retrieval,
+                               getattr(result.slots, "intent", None),
+                               result.task_complexity)
         return result
 
     log.warning("Unified intent (L3) failed, rule fallback (route=ask)")
     fb = _rule_fallback(q)
     fb.source = "rule_fallback"
+    await _emit_intent(fb.route.value, "rule_fallback", fb.confidence,
+                       fb.needs_retrieval,
+                       getattr(fb.slots, "intent", None), fb.task_complexity)
     return fb
 
 

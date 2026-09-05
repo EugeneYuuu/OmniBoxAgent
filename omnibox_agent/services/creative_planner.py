@@ -29,10 +29,6 @@ log = logging.getLogger(__name__)
 def route_task(query: str, plan_output: PlanOutput | None, ctx: Any = None) -> str:
     """Two-layer protection: returns 'qa' | 'creative'.
 
-    Layer 3 (single-section fallback) removed: if the complexity classifier
-    already decided "complex", we trust that decision and do NOT re-classify
-    as "simple" inside the DAG — that would waste the entire PLAN phase (~17s).
-
       1. CREATIVE_MODE == "off" → "qa"
       2. Plan invalid/None → "qa"
       3. Otherwise → "creative" (trust the complexity classifier)
@@ -205,16 +201,16 @@ async def plan(query: str, ctx: Any = None, *, reasoning_cb=None) -> PlanOutput:
         anchored_topic = anchored["session_topic"]
         if ctx is not None:
             ctx.input["_anchored_query"] = plan_query  # 可观测（仅展示，不参与数据流）
-        from omnibox_agent.core.trace_recorder import trace_event
-        trace_event("creative.topic_anchor", phase="creative", data={
+        from omnibox_agent.agent.events import emit_trace
+        emit_trace("creative.topic_anchor", phase="creative", data={
             "action": "anchor", "session_topic": anchored_topic,
             "rewritten": plan_query[:80]})
         log.info("Topic anchor: '%s' -> '%s'", query, plan_query)
     elif anchored["action"] == "override":
         if ctx is not None:
             ctx.input["_anchored_override"] = True
-        from omnibox_agent.core.trace_recorder import trace_event
-        trace_event("creative.topic_anchor", phase="creative", data={
+        from omnibox_agent.agent.events import emit_trace
+        emit_trace("creative.topic_anchor", phase="creative", data={
             "action": "override", "session_topic": anchored["session_topic"]})
         log.info("Topic anchor: query self-topic=%s, session memory ignored", query[:40])
 
@@ -282,8 +278,8 @@ async def plan(query: str, ctx: Any = None, *, reasoning_cb=None) -> PlanOutput:
         return _parse_plan(raw, plan_query, anchored_topic=anchored_topic)
     except Exception as e:
         log.warning("Planner failed: %r — will fallback to QA", e)
-        from omnibox_agent.core.trace_recorder import trace_event
-        trace_event("creative.plan.llm_failed", phase="creative", level="warn",
+        from omnibox_agent.agent.events import emit_trace
+        emit_trace("creative.plan.llm_failed", phase="creative", level="warn",
                     data={"reason": repr(e)[:500]})
         return PlanOutput(valid=False, error=repr(e))
 
@@ -367,11 +363,11 @@ def _parse_plan(raw: str, original_query: str,
       creative.plan.parsed       — 解析成功（含 task_count + tasks 详情）
       creative.plan.parse_failed — 解析失败（含 reason + 原始输出片段）
     """
-    from omnibox_agent.core.trace_recorder import trace_event
+    from omnibox_agent.agent.events import emit_trace
 
     if not raw or not raw.strip():
         log.warning("Planner: empty output — plan parse failed, fallback to QA")
-        trace_event("creative.plan.parse_failed", phase="creative", level="warn",
+        emit_trace("creative.plan.parse_failed", phase="creative", level="warn",
                     data={"reason": "empty planner output"})
         return PlanOutput(valid=False, error="empty planner output")
 
@@ -400,13 +396,13 @@ def _parse_plan(raw: str, original_query: str,
         tasks_data = json.loads(text)
     except json.JSONDecodeError as e:
         log.warning("Planner JSON parse failed: %s — raw: %s", e, raw[:500])
-        trace_event("creative.plan.parse_failed", phase="creative", level="warn",
+        emit_trace("creative.plan.parse_failed", phase="creative", level="warn",
                     data={"reason": f"json decode: {e}", "raw": raw[:500]})
         return PlanOutput(valid=False, error=f"json parse: {e}")
 
     if not isinstance(tasks_data, list) or not tasks_data:
         log.warning("Planner: parsed output is not a non-empty array — raw: %s", raw[:300])
-        trace_event("creative.plan.parse_failed", phase="creative", level="warn",
+        emit_trace("creative.plan.parse_failed", phase="creative", level="warn",
                     data={"reason": "not a non-empty array", "raw": raw[:300]})
         return PlanOutput(valid=False, error="not a non-empty array")
 
@@ -432,7 +428,7 @@ def _parse_plan(raw: str, original_query: str,
     if not tasks:
         log.warning("Planner: no valid tasks parsed from %d entries — raw: %s",
                     len(tasks_data) if isinstance(tasks_data, list) else -1, raw[:300])
-        trace_event("creative.plan.parse_failed", phase="creative", level="warn",
+        emit_trace("creative.plan.parse_failed", phase="creative", level="warn",
                     data={"reason": "no valid tasks parsed", "raw": raw[:300]})
         return PlanOutput(valid=False, error="no valid tasks parsed")
 
@@ -452,7 +448,7 @@ def _parse_plan(raw: str, original_query: str,
 
     log.info("Planner: %d tasks — %s", len(tasks),
              [(t.id, t.type) for t in tasks])
-    trace_event("creative.plan.parsed", phase="creative", data={
+    emit_trace("creative.plan.parsed", phase="creative", data={
         "task_count": len(tasks),
         "tasks": [{"id": t.id, "type": t.type, "query": (t.query or "")[:100]}
                   for t in tasks],

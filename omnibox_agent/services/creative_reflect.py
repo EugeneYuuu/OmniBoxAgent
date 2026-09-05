@@ -562,7 +562,7 @@ async def _build_replan_actions(
             # 不重跑子任务、不复用检索重生成，直接保留本节交 synthesize。
             # 只对「检索条件真实变化」的 sparse（re_retrieve）/ replan（new_query）
             # 触发重跑——那才有信息增益。current 版章节若含幻觉标记，由 synthesize
-            # 的 prompt 规则与外部采纳规则兜底（现状防编造口径，gating 已移除）。
+            # 的 prompt 规则与外部采纳规则兜底（现状防编造口径）。
             replanned_set.add(tid)
             log.info("Reflect: task %s quality=poor%s → skip regenerate (query unchanged)",
                      tid, f" hallucination={hall.unsupported_entities[:2]}" if (hall and hall.has_hallucination) else "")

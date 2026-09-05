@@ -15,9 +15,7 @@
   R3  不实现 partial Message 快照；boundary 只消费 delta 与终态。
   R4  ThinkingLevel 起步两档（OFF/DEFAULT）：各 provider 统一经 apply_thinking()
       控制——OFF 档 DeepSeek / 智谱均注入 `{"thinking": {"type": "disabled"}}`
-      （DEFAULT 档不干预）。旧"reasoner→deepseek-chat 降级 / 智谱不传参数"
-      假设已废弃：官方文档已无 deepseek-chat 模型（V4 统一模型 + thinking
-      参数开关），智谱 GLM-4.7+/5.x 默认开思考。
+      （DEFAULT 档不干预）。
 
 U1  ZhipuAuth 复活：openai SDK 支持注入 http_client（无 langchain-openai
       的 TypeError 限制），per-request JWT 签名。

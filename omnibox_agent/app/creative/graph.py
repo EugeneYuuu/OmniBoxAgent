@@ -37,7 +37,7 @@ from langgraph.graph import END, StateGraph
 from omnibox_agent.agent.context import AgentContext
 from omnibox_agent.agent.events import emit as emit_event
 from omnibox_agent.core.config import get_config
-from omnibox_agent.core.trace_recorder import trace_event
+from omnibox_agent.agent.events import emit_trace
 from omnibox_agent.models.note import PlanOutput, ReflectResult, SubResult
 from omnibox_agent.services.creative_planner import (
     compute_max_rounds,
@@ -454,6 +454,13 @@ async def plan_node(state: CreativeGraphState) -> CreativeGraphState:
     log.info("Creative: plan has %d tasks, max_rounds=%d",
              len(plan_output), max_rounds)
 
+    try:
+        from omnibox_agent.agent.events import current_request_id
+        await emit_event("plan", phase="creative", request_id=current_request_id(),
+                         ok=True, task_count=len(plan_output),
+                         max_rounds=max_rounds, route="dag")
+    except Exception:  # noqa: BLE001
+        pass
     await emit_event("node_done", phase="creative", node="plan", ok=True,
                      task_count=len(plan_output),
                      max_rounds=max_rounds,
@@ -533,6 +540,12 @@ async def reflect_node(state: CreativeGraphState) -> CreativeGraphState:
     ctx.metrics["creative_conflicts"] = len(reflect_result.conflicts)
     ctx.metrics["creative_replan_actions"] = len(reflect_result.replan_actions)
 
+    try:
+        from omnibox_agent.agent.events import current_request_id
+        await emit_event("reflect", phase="creative", request_id=current_request_id(), round_num=round_num, all_pass=reflect_result.all_pass, all_empty=reflect_result.all_empty, has_fixable=reflect_result.has_fixable, conflicts=len(reflect_result.conflicts), replan_actions=len(reflect_result.replan_actions), need_full_replan=bool(ctx.metrics.get("need_full_replan")))
+    except Exception:
+        pass
+
     await emit_event("node_done", phase="creative", node="reflect",
                      round_num=round_num,
                      all_pass=reflect_result.all_pass,
@@ -541,27 +554,8 @@ async def reflect_node(state: CreativeGraphState) -> CreativeGraphState:
                      conflicts=len(reflect_result.conflicts),
                      replan_actions=len(reflect_result.replan_actions))
 
-    # 三阶段方案 §11：请求级共享预算补检（替换旧反射式补检）——聚合
-    # sparse/empty 任务做一轮有界补检，建议经 replan_feedback 进入既有
-    # 重规划通道；预算存 ctx.artifacts，跨 reflect 轮累计、不乘法膨胀；
-    # 无问题任务或预算耗尽时零改动。
-    #
-    # 门控收紧（性能优化，S3）：replan_feedback 的唯一消费点是 replan_node
-    # 的 Strategy 3 全量重规划（仅当 reflect 内 empty 任务被分类为 Strategy 3、
-    # need_full_replan 置位时才会执行）。Strategy 1/2 普通重规划（sparse/poor/
-    # violation → 改写 query 直接重检索）与 all_empty 短路（→ synthesize 短路
-    # 响应）都不读 replan_feedback——这两条路径上跑补检等于白付一次决策 LLM +
-    # 一次受控检索批次（实测 reflect 轮 ~8-12s）。故仅在 need_full_replan 置位
-    # 时才补检，保证产出必然被消费；该门控恒为旧门控的子集，零回归面。
-    if ctx.metrics.get("need_full_replan"):
-        try:
-            from omnibox_agent.services.retrieval_loop import (
-                dag_supplement_search,
-            )
-            await dag_supplement_search(
-                ctx, list(plan_output), results, reflect_result)
-        except Exception as e:  # noqa: BLE001 —— 补检 best-effort
-            log.warning("DAG supplement search failed (best-effort): %s", e)
+    # need_full_replan 与 replan_feedback 由 reflect 策略分类
+    # （creative_reflect.py）写入、replan_node 消费。
 
     # v3 Reflect 强制澄清：replan 多轮（round≥3，与 max_rounds 钳制）仍有
     # poor/conflicts 时构造结构化信号，judge 走强制模式（LLM 只负责措辞）。
@@ -593,7 +587,7 @@ async def reflect_node(state: CreativeGraphState) -> CreativeGraphState:
                 "poor_count": len(forced_signals["poor_tasks"]),
                 "conflict_count": len(reflect_result.conflicts),
             }
-            trace_event("clarify.forced", phase="creative", data={
+            emit_trace("clarify.forced", phase="creative", data={
                 "round_num": round_num,
                 "reasons": forced_signals["reasons"],
                 "poor_task_ids": [t["id"] for t in forced_signals["poor_tasks"]],
@@ -630,6 +624,11 @@ async def replan_node(state: CreativeGraphState) -> CreativeGraphState:
             )
             ctx.metrics["need_full_replan"] = False
             state["go_synthesize"] = True
+            try:
+                from omnibox_agent.agent.events import current_request_id
+                await emit_event("replan", phase="creative", request_id=current_request_id(), strategy="3", outcome="limit_reached", go_synthesize=True)
+            except Exception:
+                pass
             return state
 
         ctx.metrics["full_replan_count"] = full_replan_count + 1
@@ -691,10 +690,20 @@ async def replan_node(state: CreativeGraphState) -> CreativeGraphState:
         state["round_num"] = 0
         state["plan_output"] = plan_output
         state["results"] = results
+        try:
+            from omnibox_agent.agent.events import current_request_id
+            await emit_event("replan", phase="creative", request_id=current_request_id(), strategy="3", outcome="full_replan", planned_tasks=len(plan_output), max_rounds=state.get("max_rounds"))
+        except Exception:
+            pass
         return state
 
     # Strategy 1/2: Normal replan — just loop back to SOLVE
     log.info("Creative: REPLAN → SOLVE (strategy 1/2 overrides)")
+    try:
+        from omnibox_agent.agent.events import current_request_id
+        await emit_event("replan", phase="creative", request_id=current_request_id(), strategy="1_2", outcome="retry_solve")
+    except Exception:
+        pass
     state["plan_output"] = plan_output
     state["results"] = results
     return state
@@ -733,6 +742,12 @@ async def synthesize_node(state: CreativeGraphState) -> CreativeGraphState:
     ctx.metrics["creative_missing"] = response["missing"]
     ctx.metrics["creative_llm_calls"] = ctx.llm_call_count
     ctx.metrics["creative_elapsed"] = round(ctx.elapsed(), 2)
+
+    try:
+        from omnibox_agent.agent.events import current_request_id
+        await emit_event("synthesize", phase="creative", request_id=current_request_id(), confidence=response["confidence"], partial=response["partial"], missing=len(response.get("missing", [])), sources=len(response.get("sources", [])), llm_calls=ctx.llm_call_count)
+    except Exception:
+        pass
 
     await emit_event("node_done", phase="creative", node="synthesize",
                      confidence=response["confidence"],
@@ -964,7 +979,7 @@ async def run_creative_graph(
     from omnibox_agent.core.trace_store import set_rounds
     log.info("Creative: DONE (rounds=%d, elapsed=%.1fs, llm_calls=%d)",
              round_num, ctx.elapsed(), ctx.llm_call_count)
-    trace_event("creative.done", phase="creative", data={
+    emit_trace("creative.done", phase="creative", data={
         "rounds": round_num,
         "elapsed_ms": int(ctx.elapsed() * 1000),
         "llm_calls": ctx.llm_call_count,

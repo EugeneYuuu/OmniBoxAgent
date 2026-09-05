@@ -1,10 +1,5 @@
 """RAG 检索辅助：token 预算收口 + 查询类型判定。
 
-v4.2（2026-08-28）：原 quality_gate（LLM judge 门控）+ refine_docs（CRAG
-精炼）及配套的 judge_batch / batch_judge_sentences 判定函数已随 ask/DAG
-管线整体移除——其延迟收益比不划算，相关性改由检索 rerank 精排保证。
-本模块现仅保留两个仍被使用的纯工具：
-
   1. fit_budget —— token 预算收口（QA RetrieveStep + DAG creative_solver 用，
      按组合分 combo_score = rrf_score × rerank_score 定序截断；
      rerank_score 缺省回退 rrf_score）

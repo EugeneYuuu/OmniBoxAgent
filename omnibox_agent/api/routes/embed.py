@@ -2,7 +2,7 @@
 
 v4.1: only /status (coverage check) and /delete are kept. Single-item ingest and
 backfill now live under /v1/ingest (multi-modal pipeline: image parse + async
-video enrichment). The legacy /sync-item and /backfill routes were removed.
+video enrichment).
 """
 
 import logging

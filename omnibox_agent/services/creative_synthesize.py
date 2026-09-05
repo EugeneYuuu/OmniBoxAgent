@@ -51,14 +51,11 @@ def build_short_circuit_response(results: dict[str, SubResult]) -> dict[str, Any
 
 # ── Confidence Aggregation (§9.7) ───────────────────────────────────────
 
-def aggregate_confidence(
-    results: dict[str, SubResult],
-    ctx: Any = None,
-) -> str:
+def aggregate_confidence(results: dict[str, SubResult]) -> str:
     """§9.7: Confidence = worst tier across all sub-results.
 
     - All sufficient → normal
-    - Any sparse/degraded/partial → low
+    - Any sparse/degraded → low
     - All empty → empty
     """
     if not results:
@@ -71,11 +68,6 @@ def aggregate_confidence(
     for r in results.values():
         if r.coverage_status == "sparse" or r.degraded_reason or r.confidence == "low":
             return "low"
-
-    if ctx and ctx.flags.get("partial"):
-        return "low"
-    if ctx and ctx.flags.get("gate_degraded"):
-        return "low"
 
     return "normal"
 
@@ -134,7 +126,7 @@ async def synthesize(
     ]
 
     # 5. Partial flag
-    partial = ctx.flags.get("partial", False)
+    partial = False
 
     # 6. Build Synthesize prompt
     prompt = _build_synthesize_prompt(
@@ -209,7 +201,7 @@ async def synthesize(
                 all_sources.add(str(cid))
 
     # 9. Confidence
-    confidence = aggregate_confidence(results, ctx)
+    confidence = aggregate_confidence(results)
 
     return {
         "answer": answer.strip(),

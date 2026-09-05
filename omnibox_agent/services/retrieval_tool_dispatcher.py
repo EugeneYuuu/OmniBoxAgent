@@ -117,6 +117,7 @@ _ALLOWED_KEYS: dict[str, set[str]] = {
     "temporal_search": {"query", "time_range", "time_start", "time_end"},
     "count_search": {"query", "platform", "time_range", "time_start", "time_end"},
     "expand_related": {"anchor_content_id", "limit"},
+    "comment_search": {"query"},
 }
 
 
@@ -202,7 +203,7 @@ async def dispatch_tool_batch(
     budget: RequestToolBudget | None = None,
     phase: str = "qa",
 ) -> BatchOutcome:
-    """调度一个工具调用批次（QA 循环轮 / DAG Reflect 补检共用）。
+    """调度一个工具调用批次（QA/DAG 检索循环工具轮共用；白名单按 phase 过滤）。
 
     calls：[{"tool": name, "args": {...}}, ...]（决策模型输出或 DAG 补检词
     转换而来）。串并行一票否决、整批拒绝、错误分级见模块 docstring。
@@ -213,7 +214,7 @@ async def dispatch_tool_batch(
 
     if budget is None:
         budget = ensure_request_tool_budget(None)
-    registry = get_tool_registry()
+    registry = get_tool_registry(phase)   # 组件化：白名单按 phase 暴露清单
 
     # ── 第 1/2 段：参数预处理 + Schema 校验（先序执行，业务错误不执行不记账）
     prepared: list[tuple[int, str, dict]] = []

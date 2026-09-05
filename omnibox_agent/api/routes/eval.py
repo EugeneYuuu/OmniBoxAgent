@@ -79,7 +79,6 @@ async def eval_run(request: Request):
                 "avg_recall": round(report.avg_recall, 3),
                 "p95_latency": round(report.p95_latency, 2),
                 "gate_pass_rate": round(report.gate_pass_rate, 3),
-                "fail_open_rate": round(report.fail_open_rate, 3),
                 "ondemand_rate": round(report.ondemand_rate, 3),
                 "rewrite_rate": round(report.rewrite_rate, 3),
                 "avg_llm_calls": round(report.avg_llm_calls, 1),

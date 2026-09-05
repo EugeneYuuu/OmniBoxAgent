@@ -38,6 +38,10 @@ _FALLBACK_DIR = Path("trace_fallback")
 _FLUSH_BATCH = 100
 _FLUSH_INTERVAL_SECONDS = 2.0
 
+# 保留策略（用户决策 2026-09-04）：trace 3 天保存期，到期删除；周期由环境变量控制
+_RETENTION_DAYS = int(os.getenv("ASK_TRACE_RETENTION_DAYS", "3"))
+_CLEANUP_INTERVAL_HOURS = int(os.getenv("ASK_TRACE_CLEANUP_INTERVAL_HOURS", "6"))
+
 # 字段长度（与 DDL 对齐，超长截尾加 ...）
 _MAX_QUERY = 500
 _MAX_MESSAGE = 500
@@ -283,6 +287,41 @@ def flush_loop_async() -> None:
                 _flush_batch(items)
             except Exception as e:
                 log.warning("trace_store: flush loop error: %s", e)
+
+
+# ---- 保留期清理（用户决策：3 天到期删除） ----
+
+def delete_expired_traces(retention_days: int | None = None) -> int:
+    """删除过期 trace（先删事件表、再删主表；started_at 早于截止）。返回删除主表行数。"""
+    days = max(1, int(retention_days if retention_days is not None else _RETENTION_DAYS))
+    deleted = 0
+    try:
+        with get_engine().begin() as conn:
+            conn.execute(text(
+                "DELETE FROM ask_trace_event WHERE request_id IN "
+                "(SELECT request_id FROM ask_trace WHERE started_at < "
+                "(NOW() - INTERVAL :d DAY))"), {"d": days})
+            res = conn.execute(text(
+                "DELETE FROM ask_trace WHERE started_at < (NOW() - INTERVAL :d DAY)"),
+                {"d": days})
+            deleted = int(res.rowcount or 0)
+        return deleted
+    except Exception as e:
+        log.warning("delete_expired_traces failed: %s", e)
+        return 0
+
+
+def cleanup_loop_async() -> None:
+    """后台保留期清理任务：启动即清一次，之后每 N 小时清一次。"""
+    while True:
+        try:
+            n = delete_expired_traces()
+            if n:
+                log.info("trace cleanup: removed %d expired traces (retention=%dd)",
+                         n, _RETENTION_DAYS)
+        except Exception as e:
+            log.warning("trace cleanup loop error: %s", e)
+        time.sleep(_CLEANUP_INTERVAL_HOURS * 3600)
 
 
 # ---- 终态（请求结束时调用） ----

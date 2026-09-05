@@ -29,8 +29,6 @@ class EvalResult:
     retrieved_content_ids: list[int]
     gated_content_ids: list[int]
     gate_decision: str = ""
-    gate_degraded: bool = False
-    low_confidence: bool = False
     ondemand_triggered: bool = False
     rewrite_triggered: bool = False
     refine_triggered: int = 0
@@ -64,7 +62,6 @@ class EvalReport:
     avg_recall: float = 0.0
     p95_latency: float = 0.0
     gate_pass_rate: float = 0.0
-    fail_open_rate: float = 0.0
     ondemand_rate: float = 0.0
     rewrite_rate: float = 0.0
     avg_refine_triggered: float = 0.0
@@ -79,7 +76,6 @@ class EvalReport:
             f"  Recall:      {self.avg_recall:.3f}\n"
             f"  P95 Latency: {self.p95_latency:.1f}s\n"
             f"  Gate Pass:   {self.gate_pass_rate:.1%}\n"
-            f"  Fail-Open:   {self.fail_open_rate:.1%}\n"
             f"  OnDemand:    {self.ondemand_rate:.1%}\n"
             f"  Rewrite:     {self.rewrite_rate:.1%}\n"
             f"  Avg Refine:  {self.avg_refine_triggered:.2f}\n"
@@ -128,7 +124,7 @@ class EvalRunner:
         instead of silently returning fake metrics. When the pipeline is wired:
           1. Create an AgentContext with the query
           2. Run the full pipeline (retrieve + budget fit)
-          3. Read artifacts/fused_items（v4.2：Gate 门控已移除，无 gate 判定）
+          3. Read artifacts/fused_items
         """
         start = time.monotonic()
 
@@ -195,7 +191,6 @@ class EvalRunner:
 
         # Gate metrics
         gate_pass = sum(1 for r in results if r.gate_decision == "proceed")
-        fail_open = sum(1 for r in results if r.gate_degraded)
         ondemand = sum(1 for r in results if r.ondemand_triggered)
         rewrite = sum(1 for r in results if r.rewrite_triggered)
         refine_total = sum(r.refine_triggered for r in results)
@@ -207,7 +202,6 @@ class EvalRunner:
             avg_recall=sum(recalls) / n,
             p95_latency=p95,
             gate_pass_rate=gate_pass / n,
-            fail_open_rate=fail_open / n,
             ondemand_rate=ondemand / n,
             rewrite_rate=rewrite / n,
             avg_refine_triggered=refine_total / n,

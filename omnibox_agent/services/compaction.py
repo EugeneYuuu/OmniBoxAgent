@@ -340,6 +340,14 @@ async def run_compaction(
                 return []
             to_compact = entries[:cut_point]
             previous_summary = find_last_compaction(entries)
+            try:
+                from omnibox_agent.agent.events import current_request_id, emit
+                await emit("compaction_start", phase="ask", request_id=current_request_id(),
+                           session_id=session_id, user_id=user_id,
+                           to_compact=len(to_compact), kept=len(kept),
+                           threshold=threshold, trigger="token_threshold")
+            except Exception:  # noqa: BLE001
+                pass
 
             # 2. LLM 生成摘要（平台统一模型）；lt 顺带候选（§11.2）
             raw = await llm_generate_summary(
@@ -361,6 +369,14 @@ async def run_compaction(
             await run_blocking(
                 _apply_compaction, session_id, user_id, entries, cut_point, kept, summary
             )
+            try:
+                from omnibox_agent.agent.events import current_request_id, emit
+                await emit("compaction_end", phase="ask", request_id=current_request_id(),
+                           session_id=session_id, user_id=user_id,
+                           compacted=len(to_compact), kept=len(kept),
+                           summary_chars=len(summary), lt_candidates=len(candidates))
+            except Exception:  # noqa: BLE001
+                pass
             return candidates
     except Exception as e:
         log.warning("run_compaction failed (best-effort, session=%s): %s", session_id, e)

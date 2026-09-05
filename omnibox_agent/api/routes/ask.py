@@ -33,7 +33,7 @@ from omnibox_agent.agent.orchestration.intent_recognizer import (
     build_intent_clarify_event,
     reconstruct_intent_from_clarify_resume,
 )
-from omnibox_agent.agent.events import AgentEvent, EventBus, emit, set_event_bus
+from omnibox_agent.agent.events import (AgentEvent, EventBus, emit, emit_trace, set_event_bus)
 from omnibox_agent.models.ask import AskRequest
 from omnibox_agent.api.lifecycle import get_harness
 
@@ -143,12 +143,19 @@ async def ask_stream(request: AskRequest, raw_request: Request):
         session_id=request.session_id,
         query=request.query or "",
     )
-    trace_event("ask.received", phase="ask",
-                data={
-                    "user_code": request.user_id or "",
-                    "query": (request.query or "")[:200],
-                    "has_history": bool(request.history),
-                })
+    # C 决策：总线注册即挂载（覆盖 ask.received 起的全请求），memory 订阅后补
+    _bus = EventBus()
+    set_event_bus(_bus)
+    from omnibox_agent.services.event_subscribers import LogSubscriber, TraceBridge
+    _bus.subscribe(None, TraceBridge())
+    _bus.subscribe(None, LogSubscriber())
+
+    emit_trace("ask.received", phase="ask",
+               data={
+                   "user_code": request.user_id or "",
+                   "query": (request.query or "")[:200],
+                   "has_history": bool(request.history),
+               })
     persist_trace_start(recorder)
 
     if not request.query or len(request.query.strip()) < cfg.pipeline.min_query_length:
@@ -313,8 +320,6 @@ async def ask_stream(request: AskRequest, raw_request: Request):
                     "text": _g.get("greeting", ""),
                     "sessionId": request.session_id,
                 }}, ensure_ascii=False) + "\n"
-                trace_event("ask.intent", phase="ask", data={
-                    "route": "greeting", "source": "l1", "confidence": 1.0})
                 set_route(recorder, "greeting")
                 # greeting 不检索、不依赖记忆：直接收尾（finally 负责 teardown/finalize）
                 return
@@ -347,15 +352,13 @@ async def ask_stream(request: AskRequest, raw_request: Request):
             # 三期 4.2 事件总线：请求级实例 + 横切订阅者装配（trace 桥 / 记忆
             # 持久化 / 澄清审计 / finalize 元数据 / gate 标记）。contextvar
             # 挂载后管线子任务（ensure_future）与线程池（run_blocking）自动穿透。
-            _bus = EventBus()
-            from omnibox_agent.services.event_subscribers import attach_ask_subscribers
-            attach_ask_subscribers(
-                _bus,
-                memory_manager=memory,
-                memory_state=memory_state,
-                request_id=request_id,
-            )
-            set_event_bus(_bus)
+            from omnibox_agent.services.event_subscribers import (
+                ClarifyAuditSubscriber, FinalizeMetaSubscriber, MemorySubscriber)
+            _bus.subscribe("clarify_asked", ClarifyAuditSubscriber())
+            _bus.subscribe("node_done", FinalizeMetaSubscriber())
+            if memory is not None:
+                _bus.subscribe("stream_event", MemorySubscriber(
+                    memory, memory_state or {}, request_id))
             await emit("turn_start", phase="ask", request_id=request_id,
                        user_code=request.user_id or "",
                        query=(request.query or "")[:200],
@@ -412,14 +415,7 @@ async def ask_stream(request: AskRequest, raw_request: Request):
                     intent.route.value, intent.confidence, intent.needs_retrieval,
                     intent.task_complexity, intent.needs_resolution,
                 )
-                trace_event("ask.intent", phase="ask", data={
-                    "route": intent.route.value,
-                    "confidence": intent.confidence,
-                    "needs_resolution": intent.needs_resolution,
-                    "needs_retrieval": intent.needs_retrieval,
-                    "task_complexity": intent.task_complexity,
-                    "source": intent.source,
-                })
+
                 set_complexity(recorder,
                                "complex" if intent.route == IntentRoute.DAG else "simple")
 
@@ -438,7 +434,7 @@ async def ask_stream(request: AskRequest, raw_request: Request):
                     intent.needs_clarify = False
                 else:
                     event_data = build_intent_clarify_event(intent, request.query.strip())
-                    trace_event("ask.intent_clarify", phase="ask", data={
+                    emit_trace("ask.intent_clarify", phase="ask", data={
                         "clarify_type": intent.clarify_type,
                         "route": intent.route.value,
                         "confidence": intent.confidence,
@@ -459,8 +455,6 @@ async def ask_stream(request: AskRequest, raw_request: Request):
             else:
                 route = intent.route.value
             log.info("Route decision (stream): %s", route)
-            # Ask 追踪：路由决策（§4.1 ask.route）
-            trace_event("ask.route", phase="ask", data={"route": route})
             set_route(recorder, route)
 
             # ── 统一鉴权（方案 A）：路由层解析一次 account_ids，注入 ctx.input ──

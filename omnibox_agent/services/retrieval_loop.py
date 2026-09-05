@@ -1,10 +1,12 @@
-"""P0 有界迭代检索循环（RAG-Agent三阶段升级方案 §5/§6/§7/§11）。
+"""有界迭代检索循环（检索循环组件化规格：组件通用、差异注入）。
 
 三条路线统一的循环机制：
-  - QA / resume：质量门（§6，纯计算）命中 → 决策模型逐轮判定
-    stop / search（§7 协议）→ 补检候选并入合并池 → 收口层统一收口；
-  - DAG：Reflect 阶段请求级共享预算补检（§11），替换旧
-    reflect_supplement_round（禁止并存）。
+  - QA / resume：质量门（loop_gate_hit，纯计算）命中 → 决策模型逐轮判定
+    stop / search / tool / batch → 补检候选并入合并池 → 收口层统一收口；
+  - DAG（SOLVE）：子任务粗召回后复用同一循环补检（phase=creative、DAG
+    决策 prompt、请求级共享轮次预算）。
+  决策上下文经 DecisionContext 注入（QA/DAG 各自构造）；决策 prompt /
+  工具协议（phase 级暴露）/ 模型策略 / phase 均为调用方注入项。
 
 红线（§5.1/§7/§9）：
   - raw pool 不喂正文模型、不加载详情（详情只在收口层一次）；
@@ -30,6 +32,22 @@ from omnibox_agent.models.query import Intent, QueryUnderstandingResult
 log = logging.getLogger(__name__)
 
 ProgressCb = Callable[[str, str], Awaitable[None]] | None
+
+
+def _request_id(request_input: dict | None) -> str:
+    """解析当前请求 id：request_input.request_id/requestId → trace_recorder.request_id。"""
+    if request_input:
+        rid = request_input.get("request_id") or request_input.get("requestId")
+        if rid:
+            return str(rid)
+    try:
+        from omnibox_agent.core.trace_recorder import get_recorder
+        rec = get_recorder()
+        if rec is not None and getattr(rec, "request_id", None):
+            return str(rec.request_id)
+    except Exception:
+        pass
+    return ""
 
 
 # ── 数据契约（§5.1） ────────────────────────────────────────────────────
@@ -66,6 +84,8 @@ class RetrievalLoopState:
     tool_budget: Any = None
     # P2 §18：上轮工具结果消息（isError 反馈），喂给下一轮决策
     last_tool_results: list[str] = field(default_factory=list)
+    # 已尝试的工具调用签名（tool+args 规范化 JSON），用于去重防止同调用空转（组件化修复）
+    tried_tools: list[str] = field(default_factory=list)
     elapsed_ms: int = 0
 
 
@@ -133,19 +153,17 @@ def loop_gate_hit(
     *,
     degraded: bool = False,
 ) -> tuple[bool, str]:
-    """检索循环入口判定（用户决策 2026-09-07：去写死阈值，交 LLM 决策）。
+    """检索循环入口判定：只裁定结构性例外，是否补搜交由决策模型。
 
-    历史写死阈值（候选数 < candidate_floor / 相似度 < similarity_floor）已退役：
-    它们用条数/相似度代理"召回充分性"，抓不住"候选够多但主题没覆盖"的
-    空洞召回；且检索循环的工具只做收藏库内重搜，是否值得补搜应由
-    decide_next_action 的 LLM 按候选内容判断（stop / search / tool）。
+    本函数不判断候选质量——是否值得补搜是语义判断，交由
+    decide_next_action 的 LLM 按候选内容决策（stop / search / tool）。
 
-    本函数只保留与候选质量无关的结构性例外：
+    只保留与候选质量无关的结构性例外，命中则不进循环：
       - degraded：检索降级 → 不进循环（fail-open）
       - COUNT / EXIST_CHECK：答案来自 count_with_filters，与候选数无关
       - 时间列举：答案来自时间排序
     want_classify（分类汇总）欠召回高发，允许进循环。
-    其余语义检索一律返回 True（进循环），是否补搜由 LLM 决策。
+    其余语义检索一律进循环，是否补搜由 LLM 决策。
     """
     if degraded:
         return False, "degraded"
@@ -177,6 +195,7 @@ DECISION_SYSTEM = (
     "要求：\n"
     "- 需要统计/平台过滤/时间排序/近邻扩展时，优先用对应工具，不要用 search 碰运气；\n"
     "- search 的 query 必须是对原问题的改写或细化，且不得与已尝试检索词语义重复；\n"
+    "- 工具调用同理：同一工具 + 同一检索词之前已调用过的不要重复调用（无新信息），换参数/词或直接 stop；\n"
     "- batch 调用数不得超过剩余工具预算（见输入），超限整批拒绝；\n"
     "- 候选已直接给出问题所需的具体结果时 stop（例如候选列表本身就是答案、或问题只是让推荐候选内已有内容）；"
     "反之若问题要的是统计/过滤/时间/扩展结果，即使候选很多也必须调用对应工具。\n"
@@ -258,24 +277,30 @@ def _parse_decision(text: str, tried_queries: list[str]) -> dict:
     return {"action": "invalid", "reason": f"unknown_action:{action[:30]}"}
 
 
-async def decide_next_action(
-    state: RetrievalLoopState,
-    loop_cfg: Any,
-    *,
-    tried_queries: list[str],
-    user_id: str = "",
-) -> dict:
-    """决策模型（§7 + P2 §18）：stop / search / tool / batch。
-
-    no_thinking、temperature=0.2。P2 输入补充：剩余工具预算、上轮工具
-    isError 反馈、话题检索记忆提示（候选/改写提示，§19 用途边界内）。
+@dataclass
+class DecisionContext:
+    """决策模型上下文（检索循环组件化规格 §3.1）：decide_next_action 只读此结构，
+    QA / DAG 各自构造，组件本体不再直接触碰 RetrievalLoopState 的 QA 专属字段。
     """
-    from omnibox_agent.services.llm_service import generate
-    from omnibox_agent.services.retrieval_tools import tool_protocol_text
 
+    query: str = ""
+    brief: str = ""                       # 候选摘要（_build_candidate_brief 产物）
+    facts_txt: str = "[]"                 # 已确认事实（JSON 截断后文本）
+    budget_lines: list = field(default_factory=list)   # 预算余量 + 上轮工具结果
+    hints_txt: str = ""                   # 话题检索记忆提示（QA 启用）
+    # 可选：候选 items（供 expand_related 锚点可见等；QA 保持 None 不使用）
+    candidate_items: list | None = None
+
+
+def build_qa_decision_context(
+    state: RetrievalLoopState,
+    *,
+    user_id: str = "",
+) -> DecisionContext:
+    """QA 决策上下文构造器（QA-③ 守门：与升级前 decide_next_action 内部
+    逐字节一致——brief/facts/budget/hints 的口径与截断完全复刻）。"""
     query = state.original_qu.resolved_query or ""
     brief = _build_candidate_brief(merged_items(state))
-    tried = "\n".join(f"- {q}" for q in tried_queries) or "（无）"
     facts_txt = json.dumps(state.facts, ensure_ascii=False)[:500] if state.facts else "[]"
 
     # P2 §17.1/§18：预算余量 + 上轮工具结果反馈（错误即消息）
@@ -286,8 +311,22 @@ async def decide_next_action(
     if state.last_tool_results:
         feedback = "\n".join(f"- {m[:300]}" for m in state.last_tool_results[:6])
         budget_lines.append(f"上轮工具结果：\n{feedback}")
+    # 已尝试工具调用清单（去重约束喂给决策模型，降低同工具+同词重复概率）
+    if getattr(state, "tried_tools", None):
+        _tt = []
+        for _s in state.tried_tools:
+            try:
+                _v = json.loads(_s)
+                if _v and _v[0] == "q":
+                    _tt.append(f"- {_v[1]}({_v[2]})")
+                elif _v and _v[0] == "a":
+                    _tt.append(f"- {_v[1]}({json.dumps(_v[2], ensure_ascii=False)[:120]})")
+            except Exception:
+                continue
+        if _tt:
+            budget_lines.append("已尝试工具调用：\n" + "\n".join(_tt[:6]))
 
-    # P2 §19：话题检索记忆（候选提示 / 查询改写提示，best-effort）
+    # P2 §19：话题检索记忆（候选提示 / 查询改写提示，best-effort；QA 专属）
     hints_txt = ""
     if user_id:
         try:
@@ -300,47 +339,90 @@ async def decide_next_action(
                              f"；命中过 content_id（{hc}）——仅作改写参考")
         except Exception:  # noqa: BLE001 —— 记忆提示 best-effort
             pass
+    return DecisionContext(query=query, brief=brief, facts_txt=facts_txt,
+                           budget_lines=budget_lines, hints_txt=hints_txt)
 
+
+def build_dag_decision_context(
+    state: RetrievalLoopState,
+    *,
+    user_id: str = "",
+) -> DecisionContext:
+    """DAG 决策上下文构造器（组件化规格 §3.1）：与 QA 分属两个构造器，但同样
+    启用话题记忆；额外暴露候选 items（供 expand_related 锚点等后续使用）。
+    复用的字段组装（query/brief/facts/budget/hints）与 QA 构造器同源，保证一致。"""
+    ctx = build_qa_decision_context(state, user_id=user_id)
+    ctx.candidate_items = list(merged_items(state))
+    return ctx
+
+
+async def decide_next_action(
+    decision_ctx: DecisionContext,
+    loop_cfg: Any,
+    decision_system: str,
+    phase: str = "qa",
+    request_id: str = "",
+    *,
+    tried_queries: list[str],
+) -> dict:
+    """决策模型（§7 + P2 §18）：stop / search / tool / batch。
+
+    组件化后只读 DecisionContext；no_thinking、temperature=0.2；
+    决策 prompt 与工具协议按 phase/decision_system 注入（规格 §3.1）。
+    """
+    from omnibox_agent.services.llm_service import generate
+    from omnibox_agent.services.retrieval_tools import tool_protocol_text
+    from omnibox_agent.agent.events import emit as _emit
+
+    tried = "\n".join(f"- {q}" for q in tried_queries) or "（无）"
     user = (
-        f"用户原问题：{query}{hints_txt}\n"
+        f"用户原问题：{decision_ctx.query}{decision_ctx.hints_txt}\n"
         f"已尝试检索词：\n{tried}\n"
-        f"当前候选资料：\n{brief}\n"
-        f"已确认事实：{facts_txt}\n"
-        + ("\n".join(budget_lines) if budget_lines else "")
+        f"当前候选资料：\n{decision_ctx.brief}\n"
+        f"已确认事实：{decision_ctx.facts_txt}\n"
+        + ("\n".join(decision_ctx.budget_lines) if decision_ctx.budget_lines else "")
     )
     messages = [{"role": "system",
-                 "content": DECISION_SYSTEM.replace(
-                     "{tool_protocol}", tool_protocol_text())},
+                 "content": decision_system.replace(
+                     "{tool_protocol}", tool_protocol_text(phase))},
                 {"role": "user", "content": user}]
 
     # 小模型优先（用户决策 2026-09-07）：决策任务形态简单（四选一动作 +
-    # 一句话改写），先用 intent_router 的 4B 小模型（复用其系统 key），
-    # 显著降成本/延迟；输出格式非法（字段错位/工具名塞进 action 等）时
-    # 回退默认大模型——保证不因换小模型而劣化决策质量。
+    # 一句话改写），先走 4B 小模型（决策配置，QA-① 守门：新字段未配置时
+    # 回退 intent_router 同源、零回归），输出非法或异常回退默认大模型。
     small_model_enabled = bool(getattr(loop_cfg, "decision_small_model_enabled", True))
     if small_model_enabled:
         try:
             from omnibox_agent.services.llm_langchain import generate as lg_generate
-            l2_cfg = get_config().intent_router
-            if l2_cfg.model_name and l2_cfg.api_key:
+            model_name = str(getattr(loop_cfg, "decision_small_model_name", "") or "")
+            base_url = str(getattr(loop_cfg, "decision_small_model_base_url", "") or "")
+            api_key = str(getattr(loop_cfg, "decision_small_model_api_key", "") or "")
+            if not (model_name and api_key):
+                # QA-① 回退：与升级前同源（intent_router 的 4B 小模型/系统 key）
+                l2_cfg = get_config().intent_router
+                model_name = l2_cfg.model_name or ""
+                base_url = l2_cfg.base_url or ""
+                api_key = l2_cfg.api_key or ""
+            if model_name and api_key:
                 small_text = await lg_generate(
                     messages,
-                    ai_config={"modelName": l2_cfg.model_name,
-                               "baseUrl": l2_cfg.base_url,
-                               "apiKey": l2_cfg.api_key},
+                    ai_config={"modelName": model_name,
+                               "baseUrl": base_url,
+                               "apiKey": api_key},
                     temperature=0.2,
                     max_tokens=loop_cfg.decision_max_tokens,
                     no_thinking=True,
                 )
                 small_dec = _parse_decision(small_text, tried_queries)
                 if small_dec.get("action") != "invalid":
-                    log.info("decision small-model: action=%s (fallback skipped)",
-                             small_dec.get("action"))
+                    await _emit("decision", phase=phase, request_id=request_id,
+                                model="small", action=small_dec.get("action"))
                     return small_dec
-                log.warning("decision small-model invalid (%s), falling back to big model",
-                            small_dec.get("reason"))
+                await _emit("decision_fallback", phase=phase, request_id=request_id,
+                            model="small", reason=str(small_dec.get("reason")))
         except Exception as e:  # noqa: BLE001 —— 小模型异常回退大模型
-            log.warning("decision small-model failed (%s), falling back to big model", e)
+            await _emit("decision_fallback", phase=phase, request_id=request_id,
+                        model="small", reason=str(e))
 
     text = await generate(
         messages,
@@ -348,7 +430,10 @@ async def decide_next_action(
         max_tokens=loop_cfg.decision_max_tokens,
         no_thinking=True,
     )
-    return _parse_decision(text, tried_queries)
+    dec = _parse_decision(text, tried_queries)
+    await _emit("decision", phase=phase, request_id=request_id,
+                model="big", action=dec.get("action"))
+    return dec
 
 
 # ── 主循环（§5.2/§5.3/§7/§9） ───────────────────────────────────────────
@@ -390,6 +475,9 @@ async def _loop_round(
     request_input: dict,
     retrieval_cfg: Any,
     loop_cfg: Any,
+    decision_system: str = DECISION_SYSTEM,
+    phase: str = "qa",
+    decision_ctx_builder: Any = None,
 ) -> dict:
     """单轮：决策 →（可选）补检 / 工具批次 → 轮内截断合并。
 
@@ -401,9 +489,13 @@ async def _loop_round(
     from omnibox_agent.services.ask_orchestrator import retrieve_candidates
 
     try:
+        builder = decision_ctx_builder or build_qa_decision_context
+        decision_ctx = builder(
+            state, user_id=str((request_input or {}).get("user_id", "")))
         decision = await decide_next_action(
-            state, loop_cfg, tried_queries=tried_queries,
-            user_id=str((request_input or {}).get("user_id", "")))
+            decision_ctx, loop_cfg, decision_system, phase,
+            request_id=_request_id(request_input),
+            tried_queries=tried_queries)
     except Exception as e:  # noqa: BLE001 —— LLM 失败归类为轮失败（§7）
         return {"result": "failed", "error": f"decision: {str(e)[:150]}"}
 
@@ -417,11 +509,12 @@ async def _loop_round(
         return await _tool_round(
             state, tried_queries, decision,
             account_ids=account_ids, request_input=request_input,
-            retrieval_cfg=retrieval_cfg, loop_cfg=loop_cfg)
+            retrieval_cfg=retrieval_cfg, loop_cfg=loop_cfg,
+            phase=phase)
 
     q = decision["query"]
     tried_queries.append(q)
-    await emit_event("tool_start", phase="qa", tool="retrieve_search",
+    await emit_event("tool_start", phase=phase, tool="retrieve_search",
                      query=q[:200], round=len(state.rounds) + 1)
     try:
         qu = _inherit_qu(state.original_qu, q)
@@ -436,10 +529,10 @@ async def _loop_round(
         )
         items = pool.items
     except Exception as e:  # noqa: BLE001 —— 含 ExecutorBusyError（§10）
-        await emit_event("tool_done", phase="qa", tool="retrieve_search",
+        await emit_event("tool_done", phase=phase, tool="retrieve_search",
                          ok=False, error=str(e)[:150])
         return {"result": "failed", "query": q, "error": str(e)[:200]}
-    await emit_event("tool_done", phase="qa", tool="retrieve_search",
+    await emit_event("tool_done", phase=phase, tool="retrieve_search",
                      ok=True, hits=len(items))
 
     return _merge_round_items(state, [q], items, loop_cfg)
@@ -483,6 +576,7 @@ async def _tool_round(
     request_input: dict,
     retrieval_cfg: Any,
     loop_cfg: Any,
+    phase: str = "qa",
 ) -> dict:
     """P2 §17/§18 工具轮：批次经调度器五段管道，结果并入循环状态。
 
@@ -500,6 +594,29 @@ async def _tool_round(
     if state.tool_budget is None:
         state.tool_budget = ensure_request_tool_budget(None)
 
+    # 工具去重（同 tool + 同 query 视为重复，对齐 search 的 duplicate_query 语义）；
+    # 无 query 的工具按全参签名去重。
+    def _sig(c: dict) -> str:
+        _q = str((c.get("args") or {}).get("query") or "").strip()
+        if _q:
+            return json.dumps(["q", c.get("tool"), _normalize_query(_q)], ensure_ascii=False)
+        return json.dumps(["a", c.get("tool"), c.get("args") or {}], ensure_ascii=False, sort_keys=True)
+
+    _sigs = [_sig(c) for c in calls]
+    _queries = [str(c.get("args", {}).get("query") or "").strip()
+                for c in calls if str(c.get("args", {}).get("query") or "").strip()]
+    if _sigs and all(s in state.tried_tools for s in _sigs):
+        state.additional_searches_used += 1
+        return {"result": "no_gain",
+                "query": "; ".join(_queries)[:200] or None, "added": []}
+
+    _rid = _request_id(request_input)
+    try:
+        from omnibox_agent.agent.events import emit as _emit
+        await _emit("tool_turn_start", phase=phase, request_id=_rid,
+                    tools=[c.get("tool") for c in calls], queries=_queries)
+    except Exception:  # noqa: BLE001
+        pass
     outcome = await dispatch_tool_batch(
         calls,
         base_qu=state.original_qu,
@@ -508,8 +625,19 @@ async def _tool_round(
         retrieval_cfg=retrieval_cfg,
         loop_cfg=loop_cfg,
         budget=state.tool_budget,
-        phase="qa",
+        phase=phase,
     )
+    try:
+        from omnibox_agent.agent.events import emit as _emit
+        await _emit("tool_turn_end", phase=phase, request_id=_rid,
+                    tools=[c.get("tool") for c in calls],
+                    executed=outcome.executed,
+                    budget_rejected=outcome.budget_rejected,
+                    infra=outcome.infra_error is not None,
+                    candidates=len(outcome.candidate_items or []),
+                    facts=len(outcome.facts or []))
+    except Exception:  # noqa: BLE001
+        pass
 
     if outcome.budget_rejected:
         return {"result": "budget_rejected",
@@ -520,10 +648,11 @@ async def _tool_round(
         return {"result": "failed",
                 "error": str(_unwrap_error(outcome.infra_error))[:200]}
 
-    # 工具查询词计入已尝试（防决策模型重复检索）；结果消息喂下一轮决策
-    queries = [str(c.get("args", {}).get("query") or "").strip()
-               for c in calls
-               if str(c.get("args", {}).get("query") or "").strip()]
+    # 记录本次成功执行的工具签名（去重依据）；查询词计入已尝试；结果消息喂下一轮决策
+    for _s in _sigs:
+        if _s not in state.tried_tools:
+            state.tried_tools.append(_s)
+    queries = _queries
     for q in queries:
         if q not in tried_queries:
             tried_queries.append(q)
@@ -555,6 +684,10 @@ async def run_retrieval_loop(
     loop_cfg: Any = None,
     progress_cb: ProgressCb = None,
     seed_queries: list[str] | None = None,
+    decision_system: str | None = None,
+    phase: str = "qa",
+    decision_ctx_builder: Any = None,
+    round_budget: Any = None,
 ) -> RetrievalLoopState:
     """有界迭代检索循环（§7）：进入循环 ≠ 执行补检（stop/no_gain 零检索）。
 
@@ -566,11 +699,23 @@ async def run_retrieval_loop(
     计入"已尝试检索词"，防止决策模型重复提出已执行过的补检词。
     """
     cfg = get_config()
+    from omnibox_agent.agent.events import emit as _emit
     if retrieval_cfg is None:
         retrieval_cfg = cfg.retrieval
     if loop_cfg is None:
         loop_cfg = cfg.retrieval_loop
+    if decision_system is None:
+        decision_system = DECISION_SYSTEM
 
+    _rid = _request_id(request_input)
+    try:
+        from omnibox_agent.agent.events import emit as _emit
+        await _emit("retrieve_turn_start", phase=phase, request_id=_rid,
+                    query=(state.original_qu.resolved_query or "")[:100],
+                    pool=len(state.raw_items_by_content_id),
+                    max=state.max_additional_searches)
+    except Exception:  # noqa: BLE001 —— 事件 best-effort
+        pass
     t0 = time.monotonic()
     deadline = t0 + float(loop_cfg.total_deadline_s)
     tried_queries = [
@@ -587,6 +732,22 @@ async def run_retrieval_loop(
         if remaining <= 0:
             state.stopped_by = "deadline"
             break
+        # 请求级共享轮次预算（组件化规格 §3.5：DAG 各子任务共池；QA 不传 → 零介入）
+        if round_budget is not None:
+            _rem = getattr(round_budget, "remaining", None)
+            if callable(_rem) and int(_rem() or 0) <= 0:
+                state.stopped_by = "budget"
+                break
+            _cons = getattr(round_budget, "consume", None)
+            if callable(_cons):
+                try:
+                    _cons(1)
+                except Exception as _be:  # noqa: BLE001
+                    try:
+                        await _emit("loop_budget_error", phase=phase,
+                                    request_id=_rid, reason=str(_be))
+                    except Exception:  # noqa: BLE001
+                        pass
         entered = True
         # 每轮至少一次事件 = 取消检测粒度（§9/#19）
         if progress_cb is not None:
@@ -595,8 +756,12 @@ async def run_retrieval_loop(
                     "filtering",
                     f"正在补充检索（{state.additional_searches_used + 1}/"
                     f"{state.max_additional_searches}）…")
-            except Exception:  # noqa: BLE001 —— 发帧失败不影响检索
-                log.debug("loop progress_cb failed", exc_info=True)
+            except Exception as _pe:  # noqa: BLE001 —— 发帧失败不影响检索
+                try:
+                    await _emit("loop_progress_error", phase=phase,
+                                request_id=_rid, reason=str(_pe))
+                except Exception:  # noqa: BLE001
+                    pass
 
         r_start = time.monotonic()
         rec = RetrievalLoopRound(index=len(state.rounds) + 1, action="search")
@@ -606,7 +771,9 @@ async def run_retrieval_loop(
                     state, tried_queries,
                     account_ids=account_ids, request_input=request_input,
                     retrieval_cfg=retrieval_cfg,
-                    loop_cfg=loop_cfg),
+                    loop_cfg=loop_cfg,
+                    decision_system=decision_system, phase=phase,
+                    decision_ctx_builder=decision_ctx_builder),
                 timeout=min(float(loop_cfg.per_search_deadline_s), remaining),
             )
         except asyncio.TimeoutError:
@@ -623,6 +790,14 @@ async def run_retrieval_loop(
         rec.added_content_ids = list(outcome.get("added") or [])
         rec.error = outcome.get("error")
         rec.elapsed_ms = int((time.monotonic() - r_start) * 1000)
+        try:
+            await _emit("loop_round", phase=phase, request_id=_rid,
+                        index=len(state.rounds) + 1, result=res,
+                        query=(rec.query or "")[:90],
+                        added=len(rec.added_content_ids),
+                        pool=len(state.raw_items_by_content_id))
+        except Exception:  # noqa: BLE001
+            pass
         if res == "stop":
             rec.action = "stop"
             state.stopped_by = "llm_stop"
@@ -653,183 +828,13 @@ async def run_retrieval_loop(
         # while 条件正常退出（预算耗尽路径在分支内已置 budget 的情况外）
         state.stopped_by = "budget"
     state.elapsed_ms = int((time.monotonic() - t0) * 1000)
-    return state
-
-
-# ── DAG 请求级共享预算补检（§11，替换 reflect_supplement_round） ────────
-
-DAG_SUPPLEMENT_SYSTEM = (
-    "你是创意任务的补检决策器。以下子任务因收藏检索不足而内容欠缺。\n"
-    "请生成至多 {n} 条补充检索词（针对子任务主题、面向用户收藏库的"
-    "改写/细化检索词，彼此不得语义重复）。\n"
-    '只输出 JSON 字符串数组（如 ["检索词1","检索词2"]），禁止输出其他内容；'
-    "无需补充时输出 []。"
-)
-
-
-def _parse_dag_queries(text: str, *, max_n: int,
-                       original_query: str = "") -> list[str]:
-    arr = None
-    m = re.search(r"\[.*\]", text or "", re.DOTALL)
-    if m:
-        try:
-            v = json.loads(m.group(0))
-            if isinstance(v, list):
-                arr = v
-        except (ValueError, TypeError):
-            arr = None
-    if arr is None:
-        m2 = re.search(r"\{.*\}", text or "", re.DOTALL)
-        if m2:
-            try:
-                v = json.loads(m2.group(0)).get("queries")
-                if isinstance(v, list):
-                    arr = v
-            except (ValueError, TypeError, AttributeError):
-                arr = None
-    if not arr:
-        arr = re.findall(r'"([^"]+)"', text or "")
-    out: list[str] = []
-    seen = {_normalize_query(original_query)} if original_query else set()
-    for x in arr or []:
-        q = str(x).strip()
-        n = _normalize_query(q)
-        if not q or not n or n in seen:
-            continue
-        seen.add(n)
-        out.append(q)
-        if len(out) >= max_n:
-            break
-    return out
-
-
-def dag_budget(ctx: Any) -> Any:
-    """请求级共享工具动作预算（P2 §17.2）：所有 Reflect 轮累计扣减。
-
-    上限 = min(max_additional_searches, request_budget_max)：保持 §11 的
-    DAG 成本约束（默认 1——禁止「子任务数 × 轮数」乘法膨胀），同时受
-    P2 请求级工具预算封顶；DAG 不得绕过请求级预算。挂
-    ctx.artifacts["retrieval_tool_budget"]（与 QA 同 key——DAG 回退 QA
-    时共享同一请求预算，符合"请求级"语义）。
-    """
-    from omnibox_agent.services.retrieval_tool_dispatcher import RequestToolBudget
-    budget = ctx.artifacts.get("retrieval_tool_budget")
-    if budget is None:
-        loop_max = int(get_config().retrieval_loop.max_additional_searches)
-        tools_max = int(get_config().retrieval_tools.request_budget_max)
-        budget = RequestToolBudget(max=min(loop_max, tools_max))
-        ctx.artifacts["retrieval_tool_budget"] = budget
-    return budget
-
-
-async def dag_supplement_search(
-    ctx: Any,
-    plan_tasks: list,
-    results: dict,
-    reflect_result: Any,
-) -> str | None:
-    """DAG Reflect 共享预算补检（§11 + P2 §17.2）。
-
-    聚合 sparse/empty 任务 → 一次决策生成有限补充 query（≤ 剩余预算）→
-    **经调度器五段管道**以 semantic_search 工具批次执行（白名单 / schema /
-    RequestToolBudget / 共享治理实例 / 完整检索缓存，P2 红线——DAG 不得
-    绕过请求级预算）→ 命中摘要写 ctx.metrics["replan_feedback"]（复用
-    既有重规划通道）。预算耗尽直接返回（进 replan / synthesize），
-    禁止子任务级乘法膨胀。
-    """
-    from omnibox_agent.services.llm_service import generate
-    from omnibox_agent.services.retrieval_tool_dispatcher import (
-        dispatch_tool_batch)
-
-    budget = dag_budget(ctx)
-    remaining = budget.remaining()
-    if remaining <= 0:
-        return None
-
-    coverage = getattr(reflect_result, "coverage", {}) or {}
-    problem = [
-        t for t in plan_tasks
-        if getattr(t, "type", None) == "section"
-        and coverage.get(getattr(t, "id", None)) in ("sparse", "empty")
-    ]
-    if not problem:
-        return None
-
-    loop_cfg = get_config().retrieval_loop
-    original_query = (ctx.input or {}).get("query", "") or ""
-    task_lines = [
-        f"- 子任务 {t.id}：{t.query}（检索状态：{coverage.get(t.id)}）"
-        for t in problem
-    ]
     try:
-        text = await generate(
-            [{"role": "system",
-              "content": DAG_SUPPLEMENT_SYSTEM.replace("{n}", str(remaining))},
-             {"role": "user", "content":
-                 f"原问题：{original_query[:200]}\n"
-                 f"检索不足的子任务：\n" + "\n".join(task_lines)}],
-            temperature=0.2,
-            max_tokens=loop_cfg.decision_max_tokens,
-            no_thinking=True,
-        )
-    except Exception as e:  # noqa: BLE001 —— 补检 best-effort
-        log.warning("DAG supplement decision failed (best-effort): %s", e)
-        return None
-    queries = _parse_dag_queries(
-        text, max_n=remaining, original_query=original_query)
-    if not queries:
-        return None
-
-    # §5.2 查询继承：优先复用本请求 perception 的完整 QU（filters 全保留）
-    perception = ctx.artifacts.get("perception")
-    if isinstance(perception, QueryUnderstandingResult):
-        base_qu = perception
-    else:
-        base_qu = QueryUnderstandingResult(
-            resolved_query=original_query, embedding_query=original_query)
-    account_ids = (ctx.input or {}).get("account_ids", []) or []
-
-    # P2 §17.2：补检词转 semantic_search 工具批次（经五段受控管道；
-    # tool_start/tool_done 审计帧由共享治理 hook 发布，QA/DAG 桥接复用）
-    calls = [{"tool": "semantic_search", "args": {"query": q}} for q in queries]
-    outcome = await dispatch_tool_batch(
-        calls,
-        base_qu=base_qu,
-        account_ids=account_ids,
-        request_input=dict(ctx.input or {}),
-        retrieval_cfg=get_config().retrieval,
-        loop_cfg=loop_cfg,
-        budget=budget,
-        phase="creative",
-    )
-    if outcome.budget_rejected:
-        log.warning("DAG supplement batch rejected (budget/tickets)")
-        return None
-    if outcome.infra_error is not None:
-        log.warning("DAG supplement batch infra error (best-effort): %s",
-                    outcome.infra_error)
-        return None
-
-    tool_texts: list[str] = []
-    for q, r in zip(queries, outcome.results):
-        if r.tool != "semantic_search":
-            continue
-        if r.is_error:
-            tool_texts.append(f"【补充检索：{q}】{r.message or '执行失败'}")
-        elif r.items:
-            lines = [
-                f"- {it.get('title') or ''} (content://{it.get('content_id')})："
-                f"{str(it.get('document') or '')[:120]}"
-                for it in r.items
-            ]
-            tool_texts.append(f"【补充检索：{q}】命中 {len(lines)} 条：\n"
-                              + "\n".join(lines))
-        else:
-            tool_texts.append(f"【补充检索：{q}】未命中收藏内容。")
-
-    if not tool_texts:
-        return None
-    supplement = "【共享预算补充检索】\n" + "\n".join(tool_texts)
-    feedback = ctx.metrics.get("replan_feedback", "")
-    ctx.metrics["replan_feedback"] = (feedback + "\n" + supplement).strip()
-    return supplement
+        from omnibox_agent.agent.events import emit as _emit
+        await _emit("retrieve_turn_end", phase=phase, request_id=_rid,
+                    stopped_by=state.stopped_by,
+                    rounds=state.additional_searches_used,
+                    unique=len(state.raw_items_by_content_id),
+                    elapsed_ms=state.elapsed_ms)
+    except Exception:  # noqa: BLE001
+        pass
+    return state

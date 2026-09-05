@@ -18,8 +18,6 @@
   - trace 审计字段名保留旧名（qa.clarify / creative.clarify /
     clarify_phase_qa / clarify_phase_count）
 
-（v4.2：GateFlagSubscriber 及 gate 降级标记随 Gate 门控移除一并删去）
-
 依赖方向：services → agent/core 合法；不 import app。
 """
 
@@ -40,6 +38,27 @@ log = logging.getLogger(__name__)
 _TRACE_SKIP = {"stream_event", "reasoning_frame", "clarify_asked"}
 
 
+class LogSubscriber:
+    """生命周期事件 → journal 日志（观测：每次发布即落一条 INFO）。
+
+    事件驱动日志：业务代码只 emit，journal 由此统一落；高频/节流类事件跳过。
+    """
+
+    # journal 只记语义事件：node_start/node_done 属结构生命周期且量大（图内每个节点一对），
+    # 仍进 trace（TraceBridge）供页面，但不再刷 journal，避免 node_done 刷屏（2026-09-04）
+    _SKIP = {"stream_event", "reasoning_frame", "node_start", "node_done"}
+
+    def __call__(self, ev: AgentEvent) -> None:
+        if ev.type in self._SKIP:
+            return
+        try:
+            payload = json.dumps(ev.data, ensure_ascii=False, default=str)
+        except Exception:
+            payload = repr(ev.data)
+        log.info("event=%s rid=%s phase=%s %s",
+                 ev.type, ev.request_id, ev.phase, payload[:400])
+
+
 class TraceBridge:
     """生命周期事件 → trace_event 桥（对齐语义命名：turn_start/node_*...）。
 
@@ -55,8 +74,10 @@ class TraceBridge:
         duration_ms = data.pop("duration_ms", None)
         message = data.pop("message", None)
         level = data.pop("level", "info") or "info"
+        task_id = data.pop("task_id", None)
         trace_event(ev.type, phase=ev.phase, level=level,
-                    duration_ms=duration_ms, message=message, data=data)
+                    task_id=task_id, duration_ms=duration_ms,
+                    message=message, data=data)
 
 
 # 不进 trace 的内部消费键（对象引用 / 大体积 dict）
@@ -197,7 +218,6 @@ class FinalizeMetaSubscriber:
     data 契约：{"metadata": dict, "ctx": AgentContext}（metadata 可变回写）。
     逐键对齐 pipeline 旧内联组装：
       - skills → _add_skill_metadata
-    （v4.2：gate_degraded / low_confidence 字段随 Gate 门控移除一并删去）
     """
 
     def __call__(self, ev: AgentEvent) -> None:
@@ -227,6 +247,7 @@ def attach_ask_subscribers(
     与旧路由 `if memory:` 门控等价。
     """
     bus.subscribe(None, TraceBridge())
+    bus.subscribe(None, LogSubscriber())
     bus.subscribe("clarify_asked", ClarifyAuditSubscriber())
     bus.subscribe("node_done", FinalizeMetaSubscriber())
     if memory_manager is not None:

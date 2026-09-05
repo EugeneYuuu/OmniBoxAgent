@@ -38,6 +38,7 @@ from omnibox_agent.agent.orchestration.intent_recognizer import (
 )
 from omnibox_agent.models.ask import RefItem
 from omnibox_agent.core.config import get_config
+from omnibox_agent.agent.events import emit_trace
 from omnibox_agent.core.trace_recorder import get_llm_calls
 
 log = logging.getLogger(__name__)
@@ -229,17 +230,17 @@ async def stream_qa_pipeline(
     request_input: dict,
     skill_manager: Any = None,
 ) -> AsyncGenerator[str, None]:
-    """Streaming version of the 7-step QA pipeline, driven by LangGraph.
+    """Streaming version of the QA pipeline, driven by LangGraph.
 
-    QA 子图（graph_qa.run_qa_graph）以 LangGraph 编排 Parse→Guard→Retrieve→
-    Reason→Act(流式)→done；各节点经 progress_cb/references_cb/token_cb 把
-    thinking/references/token 事件实时入队，本生成器边收边 yield（豆包式）。
+    QA 子图（graph_qa.run_qa_graph）以 LangGraph 编排 Parse→Retrieve→Skill→
+    Reason→Act→Build(流式)→done；各节点经 progress_cb/references_cb/token_cb
+    把 thinking/references/token 事件实时入队，本生成器边收边 yield（豆包式）。
     clarify/error/done 事件在 handler 层组装。
 
-    事件顺序（与旧手写驱动一致）：
-      thinking(parsing) → thinking(checking) → thinking(retrieving) →
-      thinking(filtering) → [references] → thinking(reasoning) →
-      [clarify | thinking(generating) → token* → done/error]
+    事件顺序：
+      thinking(checking)（run_qa_graph 前置统一鉴权）→ thinking(parsing) →
+      thinking(retrieving) → thinking(filtering) → [references] →
+      thinking(reasoning) → [clarify | thinking(generating) → token* → done/error]
     """
     import asyncio
     from omnibox_agent.app.qa.graph import run_qa_graph
@@ -598,7 +599,7 @@ async def _conditional_retrieve_for_conversation(
 
     Returns: (items, refs) — items 为条目详情（含 summary），refs 为 references 帧格式。
     """
-    from omnibox_agent.core.trace_recorder import trace_event
+    from omnibox_agent.agent.events import emit_trace
     try:
         from omnibox_agent.services.retrieval_store import get_content_by_ids
         from omnibox_agent.services.vector_search import vector_search, full_candidate_budget
@@ -608,14 +609,14 @@ async def _conditional_retrieve_for_conversation(
         # 统一鉴权：account_ids 由路由层解析并注入 ctx.input（ask.py），此处直读。
         account_ids = request_input.get("account_ids", []) or []
         if not account_ids:
-            trace_event("qa.conv_retrieve", phase="qa", level="warn",
+            emit_trace("qa.conv_retrieve", phase="qa", level="warn",
                         message="无可用账号，跳过检索", data={"user_id": user_id})
             return [], []
 
         items: list[dict] = []
         ref_ids = _extract_content_ids_from_messages(recent)
         if ref_ids:
-            trace_event("qa.conv_retrieve", phase="qa",
+            emit_trace("qa.conv_retrieve", phase="qa",
                         message=f"命中会话内 content:// 锚点 {len(ref_ids)} 个",
                         data={"anchor_ids": ref_ids[:20]})
             items = await run_blocking(get_content_by_ids, ref_ids, account_ids)
@@ -641,12 +642,12 @@ async def _conditional_retrieve_for_conversation(
             for rq in _dedup_queries(candidates, drop_index_refs=drop_index_refs):
                 if not rq:
                     continue
-                trace_event("qa.conv_retrieve", phase="qa",
+                emit_trace("qa.conv_retrieve", phase="qa",
                             message=f"向量检索: {rq[:60]}",
                             data={"query": rq[:100]})
                 hits = await run_blocking(vector_search, rq, user_id, n_results=n_results)
                 hits_ids = [h.get("content_id") for h in hits if h.get("content_id") is not None]
-                trace_event("qa.conv_retrieve", phase="qa",
+                emit_trace("qa.conv_retrieve", phase="qa",
                             message=f"召回 {len(hits)} 条({len(hits_ids)} 去重候选)",
                             data={"hit_ids": hits_ids[:20]})
                 for h in hits:
@@ -657,10 +658,10 @@ async def _conditional_retrieve_for_conversation(
                 items = await run_blocking(get_content_by_ids, candidate_ids[:10], account_ids)
 
         if not items:
-            trace_event("qa.conv_retrieve", phase="qa", level="warn",
+            emit_trace("qa.conv_retrieve", phase="qa", level="warn",
                         message="检索未命中条目", data={"candidate_count": len(candidate_ids) if 'candidate_ids' in locals() else 0})
             return [], []
-        trace_event("qa.conv_retrieve", phase="qa",
+        emit_trace("qa.conv_retrieve", phase="qa",
                     message=f"检索命中 {len(items)} 条收藏条目",
                     data={"item_ids": [it.get("id") for it in items if it.get("id") is not None]})
         refs = [{
@@ -709,7 +710,7 @@ async def stream_conversation_pipeline(
     事件顺序：
       thinking(generating) → [references] → token* → done/error
     """
-    from omnibox_agent.core.trace_recorder import trace_event
+    from omnibox_agent.agent.events import emit_trace
 
     t_start = time.monotonic()
     query = request_input.get("query", "")
@@ -754,7 +755,7 @@ async def stream_conversation_pipeline(
         items, refs = await _conditional_retrieve_for_conversation(
             query, recent, request_input)
 
-    trace_event("qa.conversation_memory", phase="qa", data={
+    emit_trace("qa.conversation_memory", phase="qa", data={
         "recent_turns": len(recent),
         "source": "session_context" if session_context.get("recent") else "history",
         "query": query[:50],
@@ -1154,7 +1155,7 @@ async def stream_resume_pipeline(
     resume_context 由后端在澄清时缓存（见 clarify.build_clarify_context）：
       { top_items, content_map, qu }
     """
-    from omnibox_agent.core.trace_recorder import trace_event
+    from omnibox_agent.agent.events import emit_trace
     from omnibox_agent.models.query import QueryUnderstandingResult
     # 二期 3.2：system prompt 渲染收敛 services/context_builder.py
     from omnibox_agent.services.context_builder import (  # noqa: F401
@@ -1202,7 +1203,7 @@ async def stream_resume_pipeline(
             log.warning("Incremental resume resolution failed, full rerun: %s", e)
         if incremental is not None:
             request_input["incremental_dag"] = incremental
-            trace_event("clarify.incremental_resume", phase="creative", data={
+            emit_trace("clarify.incremental_resume", phase="creative", data={
                 "skip_to": incremental.get("skip_to"),
                 "restored_results": len(incremental.get("results") or {}),
             })
@@ -1224,7 +1225,7 @@ async def stream_resume_pipeline(
                 yield ev
             return
         # 可观测性：DAG 澄清被回答并恢复重跑
-        trace_event("clarify.answered", phase="creative", data={
+        emit_trace("clarify.answered", phase="creative", data={
             "type": "dag",
             "phase": resume_context.get("phase"),
             "answer_type": request_input.get("answer_type"),
@@ -1243,7 +1244,7 @@ async def _simple_resume(
     request_input: dict,
 ) -> AsyncGenerator[str, None]:
     """simple QA 澄清恢复：用后端回传的上下文快照重建 prompt 后流式作答。"""
-    from omnibox_agent.core.trace_recorder import trace_event
+    from omnibox_agent.agent.events import emit_trace
     from omnibox_agent.models.query import QueryUnderstandingResult
     # 二期 3.2：system prompt 渲染收敛 services/context_builder.py
     from omnibox_agent.services.context_builder import (  # noqa: F401
@@ -1347,7 +1348,7 @@ async def _simple_resume(
             _initial_candidates.append(_it)
         loop_state = new_loop_state(
             qu_result, _initial_candidates,
-            max_additional_searches=_loop_cfg.resume_max_additional_searches,
+            max_additional_searches=_loop_cfg.max_additional_searches,   # resume 与 QA/DAG 同口径（用户决策 2026-09-04：不单独区分 resume）
             initial_total_count=len(top_items),
         )
         # P2 §17.1：请求级工具预算挂载（与 QA/DAG 共享同口径）
@@ -1598,7 +1599,7 @@ async def _simple_resume(
     if _cids:
         metadata["contentIds"] = _cids
     # 可观测性：澄清被回答（simple QA resume）
-    trace_event("clarify.answered", phase="qa", data={
+    emit_trace("clarify.answered", phase="qa", data={
         "type": "simple",
         "answer_type": request_input.get("answer_type"),
         "answer_key": request_input.get("answer_key"),

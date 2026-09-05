@@ -5,7 +5,7 @@ without changing the Context class.
 
 v4.1 additions:
   - Counters dict (ondemand/rewrite attempts)
-  - Flags dict (gate_degraded / low_confidence / partial)
+  - Flags dict (cross-step state propagation)
   - llm_call_count for cost tracking
 
 Note: no deadline clock — pipelines are not time-limited.
@@ -67,7 +67,7 @@ class AgentContext:
     # v4.1: Counters for gate fallback chain (ondemand parse, rewrite)
     counters: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
-    # v4.1: Flags for degraded/partial state propagation
+    # v4.1: Flags for cross-step state propagation
     flags: dict[str, Any] = field(default_factory=dict)
 
     # v4.1: LLM call counter (cost tracking, §11)

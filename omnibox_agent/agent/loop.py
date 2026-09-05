@@ -1,8 +1,7 @@
 """Pipeline primitives: PipelineStep, exceptions, thread-pool helpers.
 
-AgentLoop（手写顺序驱动）已删除，QA 编排改由 LangGraph 子图
-（app/qa/graph.run_qa_graph）接管。本模块仅保留 PipelineStep 基类、
-异常类型和 run_blocking 线程池辅助函数。
+QA 编排由 LangGraph 子图（app/qa/graph.run_qa_graph）接管；本模块仅保留
+PipelineStep 基类、异常类型和 run_blocking 线程池辅助函数。
 """
 
 from __future__ import annotations
@@ -52,9 +51,8 @@ class PipelineStep:
     Convention: steps must be stateless. The same instance is shared
     across all concurrent requests. All request data flows through ctx.
 
-    Note: no per-step timeouts — the pipeline is not time-limited. LLM calls
-    carry their own (now removed) timeouts; actual network errors surface as
-    exceptions handled per step.
+    Note: no per-step timeouts — the pipeline is not time-limited. Actual
+    network errors surface as exceptions handled per step.
     """
 
     name: str

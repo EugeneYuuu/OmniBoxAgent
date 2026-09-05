@@ -50,9 +50,6 @@ def to_chroma_where(filters: dict[str, Any]) -> dict | None:
     if user_id is not None:
         conditions.append({"user_id": user_id})
 
-    # favorite_only 已废弃：库内内容即收藏，向量库只存收藏内容，无需过滤。
-    # 存量向量 metadata 中的 is_favorite 字段不再参与查询。
-
     platform = filters.get("platform")
     if platform:
         conditions.append({"platform": platform})

@@ -92,6 +92,12 @@ class RetrievalConfig:
     rrf_k: int = 60
     rrf_vector_weight: float = 0.8
     rrf_bm25_weight: float = 0.2
+    # ── BM25 补召回通道（实验性，默认关）──
+    # 定位：独立于向量召回，对用户全文做词频检索，把向量池外/弱召回的关键词
+    # 精确命中补进候选池；只补召回、不主导排序、不抬高组合分截断线（护栏在收口层）。
+    rrf_bm25_enabled: bool = False
+    rrf_bm25_top_n: int = 60
+    rrf_bm25_rerank_floor: float = 0.25
     # Comment supplement channel: comment vectors join the SAME retrieval
     # pipeline step as main/media, but with an INDEPENDENT top-k budget
     # (comment_candidate_n) — they are never squeezed by the primary
@@ -122,21 +128,9 @@ class RetrievalConfig:
     # HTTP 显式超时：retrieve_pipeline 跑在 run_blocking 有界线程池（8 ticket），
     # 无超时的慢调用会占住线程位（ExecutorBusyError 风险，§4.9）。
     rerank_timeout_s: float = 5.0
-    # 精排置信度阈值（relevance_score 0~1）：低于此分的候选视为与查询不相关，
-    # 在收口层直接剔除——不进引用角标、不给 LLM（"低置信不召回"，用户决策）。
-    # 仅对本次真正走精排的候选生效（rerank 失败回退 RRF 时无此分，fail-open
-    # 保持现状）；0 = 不启用（历史行为）。
     rerank_threshold: float = 0.02
-    # 精排后相对截断：即使候选都过绝对阈值（泛化 query 大量弱相关命中也会过
-    # 0.02），也只保留相对最强的 top N——砍掉长尾弱相关，控制 fused/引用规模。
-    # 0 = 不截断（只靠绝对阈值）。
-    # ⚠️ 2026-09-07 起被 rerank_combo_cutoff 取代（组合分相对截断）：
-    #   绝对阈值（0.02）在 embedding-3 窄带相似度下失效——相关 rerank 分与
-    #   无关 rerank 分都被压在 0.4~0.9 且互相重叠，0.02 挡不住泛化 query 的
-    #   无关尾；固定 top N 又无法随池规模自适应。保留字段仅兼容旧 env。
     rerank_keep_top_n: int = 50
-    # 组合分相对截断系数（用户决策 2026-09-07，取代 rerank_threshold +
-    # rerank_keep_top_n）：combo = rrf_score × rerank_score，保留
+    # 组合分相对截断系数（用户决策 2026-09-07）：combo = rrf_score × rerank_score，保留
     # combo ≥ max(combo) × 该值 的候选，其余剔除。相对截断按本池最强信号
     # 自适应，5 query 实测（巴厘岛/上海面/蔚来/巴厘岛美食/塞尔达）：
     # 保留 7~16 条、无关混入 ≈ 1 条。0 = 不截断（保留全量，历史行为）。
@@ -189,25 +183,6 @@ class IngestionConfig:
     video_max_consecutive_errors: int = 8  # 视频任务连续异常上限, 超过则放弃该任务
     index_version: str = "v4"            # 索引格式版本, 格式/模型变更时递增触发全库重建
     mcp_retry_max: int = 2              # MCP 调用重试次数(指数退避)
-
-
-@dataclass
-class GateConfig:
-    """v4.1 Layer 2 quality gate configuration."""
-    enabled: bool = True                  # Gate on/off (rollback switch)
-    max_ondemand_images: int = 6         # 查询期补解析图片数上限
-    refinement_min_chars: int = 300      # CRAG 知识精炼触发阈值(字)
-    refinement_fallback_mode: str = "keep_full"  # 无句子通过阈值时的兜底模式
-    gate_retry_max: int = 2             # 批量判定 JSON 解析失败重试次数
-    # Skip the (expensive, and for very large sets useless) relevance judge
-    # when the candidate set exceeds this size — keep everything and let
-    # refinement + budget fit proceed (e.g. unbounded aggregation queries).
-    max_judge_docs: int = 120
-    # ── 评论区兜底（comment fallback drill）──
-    # 用户原则：内容正文找不到问题的语义时（judge 无 relevant、仅
-    # topic_relevant），再去该内容的评论向量找。0 = 关闭兜底（回滚开关）。
-    comment_drill_max_items: int = 5     # 最多为前 N 条条目附评论文本
-    comment_drill_max_chars: int = 400   # 每条评论文本注入截断（字符）
 
 
 @dataclass
@@ -307,7 +282,6 @@ class ClarifyConfig:
       与 X-Clarify-Enabled 请求头透传控制）
     - max_total_per_stream: 同一 Stream（同一 clarify_session_id 的整个问答链路）
       内最多允许的总澄清次数；达到上限后，无论哪个澄清点都强制兜底作答。
-      （max_per_ask 为 v2 起废弃的兼容字段，不再参与上限计算）
     - max_per_phase_qa: Simple QA 管线同一澄清点（Reason 节点）内最多允许连续澄清次数
     - max_per_phase_dag: DAG/Creative 管线每个节点（Plan/Reflect/Synthesize 各算一个
       独立计数点）内最多允许连续澄清次数
@@ -317,7 +291,7 @@ class ClarifyConfig:
       LLM 仅负责措辞；计数上限仍生效（见 judge_dag_clarification 的 forced 参数）
     """
     enabled: bool = True
-    max_per_ask: int = 5                  # ← v2 起废弃：仅向后兼容旧调用方，不再参与上限计算
+    max_per_ask: int = 5
     max_total_per_stream: int = 5         # ← 新权威：整流上限 5
     max_per_phase_qa: int = 3             # Simple: 单节点最多 3
     max_per_phase_dag: int = 2            # DAG: plan/reflect/synthesize 各点最多2
@@ -334,11 +308,7 @@ class ClarifyConfig:
     reflect_force_on_conflicts: bool = True  # conflicts ≥1 → 触发（replan 修不了，交用户裁决）
 
     def effective_max_total(self) -> int:
-        """整流上限（v2/R2 修复）：直接返回 max_total_per_stream。
-
-        旧实现取 max(max_per_ask, max_total_per_stream)，导致收紧配置永远被旧字段
-        顶回（如设 CLARIFY_MAX_TOTAL_PER_STREAM=3 仍得 5）——上限无法调小。
-        """
+        """整流上限：直接返回 max_total_per_stream。"""
         return self.max_total_per_stream
 
 
@@ -358,14 +328,14 @@ class MemoryConfig:
     + MEMORY_HARNESS_INTEGRATION_DESIGN.md V2.0 §4.2 / §13.3）。
 
     - enabled: ⚠️ V2.0 起默认开（原灰度默认关）；env MEMORY_ENABLED，false=部署层熔断。
-    - whitelist_users: V2.0 废弃（由 flag 平台取代，§17）——读入仅记 warning，不参与判定。
+    - whitelist_users: 读入仅记 warning，不参与判定。
     - reply_max_tokens: 必须 ≥ 生成侧 stream_chat 的 max_tokens（4096），否则回复溢出窗口。
     - keep_recent_tokens + max_summary_tokens 之和必须 < context_budget。
     - cleanup_interval_hours / cleanup_enabled: harness 托管的后台清理（§6.5 所有权）。
     - long_term_*: 长期记忆（L1 画像 / L2 偏好 / L3 向量，第二部分 §13.3）。
     """
     enabled: bool = True              # ⚠️ V2.0 默认开（原 False）；env: MEMORY_ENABLED，false=部署层熔断
-    whitelist_users: list[str] = field(default_factory=list)   # 废弃：读入仅记 warning，不参与判定（§17）
+    whitelist_users: list[str] = field(default_factory=list)
     default_window_tokens: int = 384000
     reply_max_tokens: int = 4096
     reserve_tokens: int = 500
@@ -473,8 +443,7 @@ class RetrievalLoopConfig:
     不设启停开关：检索循环实现后即为默认行为，回滚通过代码回滚完成（§2.5）。
     """
 
-    max_additional_searches: int = 1        # QA / DAG 单请求补检次数上限
-    resume_max_additional_searches: int = 1  # resume 场景补检上限（§8.2）
+    max_additional_searches: int = 6        # 检索循环补检次数上限（QA/DAG/resume 共用，2026-09-04 实测上调 1→3→6；no_gain/stop 自限，放行不等于必用）
     max_results_per_search: int = 5         # 单次补检并入合并池的候选条数上限
     decision_max_tokens: int = 512          # 决策 LLM max_tokens
     # 决策模型小模型优先（用户决策 2026-09-07）：decide_next_action 先用
@@ -483,11 +452,15 @@ class RetrievalLoopConfig:
     decision_small_model_enabled: bool = True
     per_search_deadline_s: int = 15         # 单轮（决策+检索）超时
     total_deadline_s: int = 30              # 整个循环超时
-    # ⚠️ 2026-09-07 起退役（用户决策）：loop_gate_hit 不再用条数/相似度阈值，
-    # 一律交 decide_next_action 的 LLM 判断召回充分性。字段保留仅兼容旧 env。
-    candidate_floor: int = 3                # [已废弃] 质量门：候选数下限
-    similarity_floor: float = 0.30          # [已废弃] 质量门：相似度下限
     finalize_max_items: int = 50            # 收口截断上限，约束 SQL 详情行数（§4）
+    # 组件化（检索循环组件化规格）：决策小模型独立配置。QA-① 守门点——
+    # 默认与 intent_router 同模型同 key（回退链见 load_config），保证 QA 决策字节不变。
+    decision_small_model_name: str = "Qwen/Qwen3.5-4B"
+    decision_small_model_base_url: str = "https://api.siliconflow.cn/v1"
+    decision_small_model_api_key: str = ""
+    # 请求级共享决策轮上限（DAG SOLVE 循环：全部子任务共池扣减；与 RequestToolBudget
+    # 的工具调用计数口径并列，此处计「决策轮」）。初始值宽松，经极端用例标定后收敛写死。
+    request_round_budget: int = 8
 
 
 @dataclass
@@ -567,7 +540,6 @@ class Config:
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
     fingerprint_salt: str = "omnihub-ask-agent-v1"
     ingestion: IngestionConfig = field(default_factory=IngestionConfig)
-    gate: GateConfig = field(default_factory=GateConfig)
     creative: CreativeConfig = field(default_factory=CreativeConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
     clarify: ClarifyConfig = field(default_factory=ClarifyConfig)
@@ -629,6 +601,9 @@ def load_config() -> Config:
             rrf_k=int(os.getenv("RRF_K", "60")),
             rrf_vector_weight=float(os.getenv("RRF_VECTOR_WEIGHT", "0.6")),
             rrf_bm25_weight=float(os.getenv("RRF_BM25_WEIGHT", "0.4")),
+            rrf_bm25_enabled=os.getenv("RRF_BM25_ENABLED", "false").lower() == "true",
+            rrf_bm25_top_n=int(os.getenv("RRF_BM25_TOP_N", "60")),
+            rrf_bm25_rerank_floor=_parse_float_env(os.getenv("RRF_BM25_RERANK_FLOOR"), 0.25),
             rrf_comment_weight=float(os.getenv("RRF_COMMENT_WEIGHT", "0.3")),
             comment_candidate_n=int(os.getenv("RETRIEVAL_COMMENT_CANDIDATE_N", "200")),
             retrieval_max_candidates=int(os.getenv("RETRIEVAL_MAX_CANDIDATES", "5000")),
@@ -702,14 +677,6 @@ def load_config() -> Config:
             index_version=os.getenv("INDEX_VERSION", "v4"),
             mcp_retry_max=int(os.getenv("MCP_RETRY_MAX", "2")),
         ),
-        gate=GateConfig(
-            enabled=os.getenv("GATE_ENABLED", "true").lower() == "true",
-            max_ondemand_images=int(os.getenv("MAX_ONDEMAND_IMAGES", "6")),
-            refinement_min_chars=int(os.getenv("REFINEMENT_MIN_CHARS", "300")),
-            refinement_fallback_mode=os.getenv("REFINEMENT_FALLBACK_MODE", "keep_full"),
-            gate_retry_max=int(os.getenv("GATE_RETRY_MAX", "2")),
-            max_judge_docs=int(os.getenv("GATE_MAX_JUDGE_DOCS", "120")),
-        ),
         creative=CreativeConfig(
             mode=os.getenv("CREATIVE_MODE", "on"),
             absolute_max_rounds=int(os.getenv("ABSOLUTE_MAX_ROUNDS", "10")),
@@ -721,7 +688,7 @@ def load_config() -> Config:
             context_token_budget=int(os.getenv("CONTEXT_TOKEN_BUDGET", "3000")),
             synthesize_token_budget=int(os.getenv("SYNTHESIZE_TOKEN_BUDGET", "15000")),
             synthesize_max_tokens=int(os.getenv("SYNTHESIZE_MAX_TOKENS", "6144")),
-            creative_context_token_budget=int(os.getenv("CREATIVE_CONTEXT_TOKEN_BUDGET", "15000")),
+            creative_context_token_budget=int(os.getenv("CREATIVE_CONTEXT_TOKEN_BUDGET", "12000")),
             unbounded_context_token_budget=int(os.getenv("UNBOUNDED_CONTEXT_TOKEN_BUDGET", "12000")),
         ),
         clarify=ClarifyConfig(
@@ -757,16 +724,22 @@ def load_config() -> Config:
             max_chars=int(os.getenv("REASONING_MAX_CHARS", "8192")),
         ),
         retrieval_loop=RetrievalLoopConfig(
-            max_additional_searches=int(os.getenv("RETRIEVAL_LOOP_MAX_ADDITIONAL_SEARCHES", "1")),
-            resume_max_additional_searches=int(os.getenv("RETRIEVAL_LOOP_RESUME_MAX_ADDITIONAL_SEARCHES", "1")),
+            max_additional_searches=int(os.getenv("RETRIEVAL_LOOP_MAX_ADDITIONAL_SEARCHES", "6")),
             max_results_per_search=int(os.getenv("RETRIEVAL_LOOP_MAX_RESULTS_PER_SEARCH", "5")),
             decision_max_tokens=int(os.getenv("RETRIEVAL_LOOP_DECISION_MAX_TOKENS", "512")),
             decision_small_model_enabled=os.getenv("RETRIEVAL_LOOP_SMALL_MODEL", "true").lower() == "true",
             per_search_deadline_s=int(os.getenv("RETRIEVAL_LOOP_PER_SEARCH_DEADLINE_S", "15")),
             total_deadline_s=int(os.getenv("RETRIEVAL_LOOP_TOTAL_DEADLINE_S", "30")),
-            candidate_floor=int(os.getenv("RETRIEVAL_LOOP_CANDIDATE_FLOOR", "3")),
-            similarity_floor=_parse_float_env(os.getenv("RETRIEVAL_LOOP_SIMILARITY_FLOOR"), 0.30),
             finalize_max_items=int(os.getenv("RETRIEVAL_LOOP_FINALIZE_MAX_ITEMS", "50")),
+            decision_small_model_name=os.getenv("RETRIEVAL_LOOP_DECISION_MODEL_NAME",
+                                                os.getenv("INTENT_SMALL_MODEL_NAME", "Qwen/Qwen3.5-4B")),
+            decision_small_model_base_url=os.getenv("RETRIEVAL_LOOP_DECISION_MODEL_BASE_URL",
+                                                    os.getenv("INTENT_SMALL_MODEL_BASE_URL",
+                                                              "https://api.siliconflow.cn/v1")),
+            decision_small_model_api_key=(os.getenv("RETRIEVAL_LOOP_DECISION_MODEL_API_KEY")
+                                          or os.getenv("INTENT_SMALL_MODEL_API_KEY")
+                                          or os.getenv("SILICONFLOW_API_KEY", "")),
+            request_round_budget=int(os.getenv("RETRIEVAL_LOOP_REQUEST_ROUND_BUDGET", "8")),
         ),
         query_decomposition=QueryDecompositionConfig(
             max_subqueries=int(os.getenv("QUERY_DECOMPOSITION_MAX_SUBQUERIES", "3")),

@@ -130,3 +130,60 @@ async def emit(
         return
     await bus.publish(AgentEvent(
         type=event_type, phase=phase, data=data, request_id=request_id))
+
+
+def current_request_id() -> str:
+    """当前活跃追踪的 request_id；无活跃追踪时返回空串（供任意节点事件复用）。"""
+    try:
+        from omnibox_agent.core.trace_recorder import get_recorder
+        rec = get_recorder()
+        if rec is not None and getattr(rec, "request_id", None):
+            return str(rec.request_id)
+    except Exception:
+        pass
+    return ""
+
+
+def emit_trace(
+    event: str,
+    phase: str = "ask",
+    level: str = "info",
+    *,
+    task_id: str | None = None,
+    duration_ms: int | None = None,
+    message: str | None = None,
+    data: dict[str, Any] | None = None,
+) -> bool:
+    """与 trace_event 同签名的**同步事件发布**适配器（手动 trace 埋点迁移入口）。
+
+    历史 trace_event 均为同步调用（含 run_blocking 线程），故发布也须同步：
+    直接对匹配的**同步**订阅者（TraceBridge/LogSubscriber）分发；异步订阅者
+    仅订阅特定事件类型，本类业务事件不命中，无需 await。未挂总线时 no-op。
+    """
+    try:
+        bus = _active_bus.get()
+        if bus is None:
+            return True
+        payload = dict(data or {})
+        if task_id is not None:
+            payload["task_id"] = task_id
+        payload["level"] = level
+        if duration_ms is not None:
+            payload["duration_ms"] = duration_ms
+        if message is not None:
+            payload["message"] = message
+        ev = AgentEvent(type=event, phase=phase, data=payload,
+                        request_id=current_request_id())
+        for h in [*bus._handlers.get(event, ()),
+                  *bus._handlers.get(None, ())]:
+            try:
+                r = h(ev)
+                if inspect.isawaitable(r):
+                    # 同步上下文（含 run_blocking 线程）无法 await：本类事件不命中
+                    # 异步订阅者（Memory/Clarify/Finalize 只订阅各自类型），跳过即可
+                    pass
+            except Exception:  # noqa: BLE001 —— 订阅者隔离
+                pass
+        return True
+    except Exception:
+        return False

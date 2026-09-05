@@ -47,6 +47,34 @@ def stop_trace_flush() -> None:
         _trace_flush_task = None
 
 
+# ---- Ask 追踪保留期清理（用户决策 2026-09-04：3 天到期删除，Agent 自清） ----
+
+_trace_cleanup_task: asyncio.Task | None = None
+
+
+async def _trace_cleanup_worker() -> None:
+    """后台线程跑 trace_store.cleanup_loop_async（启动清一次，之后每 N 小时）。"""
+    from omnibox_agent.core.trace_store import cleanup_loop_async
+
+    await asyncio.to_thread(cleanup_loop_async)
+
+
+def start_trace_cleanup() -> None:
+    """启动 trace 保留期清理任务（幂等）。"""
+    global _trace_cleanup_task
+    if _trace_cleanup_task is None or _trace_cleanup_task.done():
+        _trace_cleanup_task = asyncio.create_task(_trace_cleanup_worker())
+        log.info("Ask trace cleanup task started (retention=3d)")
+
+
+def stop_trace_cleanup() -> None:
+    """停止清理任务。"""
+    global _trace_cleanup_task
+    if _trace_cleanup_task is not None:
+        _trace_cleanup_task.cancel()
+        _trace_cleanup_task = None
+
+
 def get_harness():
     """Get or create the harness singleton. Idempotent — only creates once."""
     global _harness
@@ -146,8 +174,9 @@ async def start_harness() -> dict[str, Any]:
     try:
         await harness.start()
         log.info("AgentHarness started with %d agents", len(harness.agents))
-        # Ask 追踪：启动事件批量 flush 任务
+        # Ask 追踪：启动事件批量 flush 任务 + 保留期清理（3 天到期删除）
         start_trace_flush()
+        start_trace_cleanup()
         return {"ok": True, "agents": len(harness.agents)}
     except Exception as e:
         log.exception("AgentHarness start failed")
@@ -157,7 +186,8 @@ async def start_harness() -> dict[str, Any]:
 async def stop_harness() -> None:
     """Stop harness gracefully."""
     global _harness
-    # Ask 追踪：停止 flush 任务（先排空队列）
+    # Ask 追踪：停止 flush/清理任务
+    stop_trace_cleanup()
     stop_trace_flush()
     if _harness is None:
         return

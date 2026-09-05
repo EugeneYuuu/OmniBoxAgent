@@ -1,10 +1,7 @@
 """SQL data layer: tenant-scoped content lookups + plain filtered counts.
 
-v4.1 flow fix: retrieval is vector-driven (ChromaDB embedding). The legacy
-FULLTEXT / LIKE / recent search channels and keyword-gated statistics were
-removed from the flow — they produced counts inconsistent with the vector
-recall (e.g. "共找到 0 条" while 58 items were shown). Only the functions
-still used by the pipeline remain here.
+Retrieval is vector-driven (ChromaDB embedding); only the SQL functions
+still used by the pipeline live here.
 """
 
 import logging
@@ -95,8 +92,6 @@ def count_with_filters(
     """Plain filtered COUNT of the user's content — NO keywords, NO FULLTEXT,
     NO LIKE. Used for COUNT-intent queries so "how many" stays accurate and
     consistent with the vector recall instead of keyword-gated at 0.
-
-    favorite_only 参数已废弃：库内内容即收藏（is_favorite 字段已从表删除）。
     """
     session = get_session()
     try:
@@ -162,7 +157,7 @@ def get_comments_for_content_ids(content_ids: list[int]) -> dict[int, list[str]]
 
 
 def get_all_content_for_user(account_ids: list[str], favorite_only: bool = True) -> list[dict]:
-    """库内内容即收藏（favorite_only 参数已废弃，is_favorite 列已删除）。"""
+    """库内内容即收藏。"""
     session = get_session()
     try:
         conditions = ["c.account_id IN :aids"]
