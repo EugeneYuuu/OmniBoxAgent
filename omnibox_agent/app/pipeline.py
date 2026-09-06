@@ -1413,6 +1413,7 @@ async def _simple_resume(
                     get_config().retrieval,
                     get_config().generation,
                     initial_total_count=loop_state.initial_total_count,
+                    limit_count=qu_result.limit_count,
                     user_id=request_input.get("user_id", "") or "",
                 )
             except Exception as e:

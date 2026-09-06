@@ -73,13 +73,17 @@ class SyncConfig:
 @dataclass
 class RetrievalConfig:
     top_n: int = 5
-    # 粗召回 topk（第一阶段，向量召回）：100。这是语义相似度召回预算，
-    # 决定进 RRF 融合的候选数量上限。时间列举类查询会被全库召回覆盖以保新收藏。
-    candidate_n: int = 100
+    # 粗召回 topk（第一阶段，向量召回）：50（常规语义查询；recency/存在/计数同为
+    # 50，见 recency_top_n）。这是语义相似度召回预算，决定进 RRF 融合的候选数量
+    # 上限。时间列举类查询会被全库召回覆盖以保新收藏。
+    candidate_n: int = 50
     recency_top_n: int = 50
-    # 精召回 topk（第二阶段，排序后截取）：20~50。粗召回融合并排序后，
-    # 用户未显式指定条数时按此截取进入门控/生成。用户问题自带 topk（limit_count）
-    # 时优先使用用户值，覆盖本默认。
+    # eff_top_n 默认档（排序后的"条数保险"上限，非主截断）：用户带条数取
+    # limit_count；时间列举/普通有界查询 = 20；无界（分类/聚合/无显式限制）
+    # = None。⚠️ 主截断在收口层：rerank 后按 combo 相对截断（rerank_combo_cutoff，
+    # 保留 combo ≥ max×cutoff，无固定条，
+    # eff_top_n 只是兜底条数上限，finalize 里 cap = min(eff_top_n,
+    # retrieval_loop.finalize_max_items=50) 保证不给生成超额候选。
     refine_top_n: int = 20
     # Unbounded mode (used when the user did NOT ask for a specific count or
     # time window — e.g. aggregation / summary queries). Widens recall so the
@@ -90,12 +94,15 @@ class RetrievalConfig:
     # generator may receive more via the unbounded path).
     reference_display_limit: int = 20
     rrf_k: int = 60
-    rrf_vector_weight: float = 0.8
+    # 权重 = 每路 rank 贡献的乘数（vector/comment 还会乘 Chroma 相似度 sim，BM25 不乘）。
+    # BM25 是补召回：bm25_weight 须明显低于 vector_weight（0.6/0.2 ≈ 1:3），否则其
+    # rank-1 贡献（0.2/61）会压过中低 sim 的向量 rank-1（0.6/61×sim）——反客为主。
+    rrf_vector_weight: float = 0.6
     rrf_bm25_weight: float = 0.2
-    # ── BM25 补召回通道（实验性，默认关）──
+    # ── BM25 补召回通道（2026-09 起默认开）──
     # 定位：独立于向量召回，对用户全文做词频检索，把向量池外/弱召回的关键词
     # 精确命中补进候选池；只补召回、不主导排序、不抬高组合分截断线（护栏在收口层）。
-    rrf_bm25_enabled: bool = False
+    rrf_bm25_enabled: bool = True
     rrf_bm25_top_n: int = 60
     rrf_bm25_rerank_floor: float = 0.25
     # Comment supplement channel: comment vectors join the SAME retrieval
@@ -132,8 +139,6 @@ class RetrievalConfig:
     rerank_keep_top_n: int = 50
     # 组合分相对截断系数（用户决策 2026-09-07）：combo = rrf_score × rerank_score，保留
     # combo ≥ max(combo) × 该值 的候选，其余剔除。相对截断按本池最强信号
-    # 自适应，5 query 实测（巴厘岛/上海面/蔚来/巴厘岛美食/塞尔达）：
-    # 保留 7~16 条、无关混入 ≈ 1 条。0 = 不截断（保留全量，历史行为）。
     rerank_combo_cutoff: float = 0.10
     # 单文档送精排的字符截断，控 input_tokens 计费。
     rerank_doc_max_chars: int = 2000
@@ -203,15 +208,15 @@ class CreativeConfig:
 @dataclass
 class GenerationConfig:
     """v4.1 Layer 3 generation configuration."""
-    context_token_budget: int = 3000     # 检索内容注入上限（bounded 查询）
+    context_token_budget: int = 12000    # 检索内容注入上限（bounded 查询；2026-09 起与 unbounded 同为 12000，不再因有界压缩上下文）
     synthesize_token_budget: int = 12000  # 合成输入上限
     # 合成输出上限（no_thinking 后无需为思考预留；6144 ≈ 万汉字级长文够用）
     synthesize_max_tokens: int = 6144
-    # DAG sub-agent 单 section 详情注入上限（独立于 simple QA 的 context_token_budget，
-    # 避免调大公共值波及 simple QA；配合 fit_budget top_k_complete 保前 N 条完整）
+    # DAG sub-agent 单 section 详情注入档（creative_context_token_budget，配合
+    # fit_budget top_k_complete 保前 N 条完整）
     creative_context_token_budget: int = 12000
-    # Wider budget used for unbounded aggregation / summary queries so the
-    # whole主题范畴 actually reaches the LLM after the gate.
+    # 无界（聚合/汇总/分类）检索内容注入档；2026-09 起与有界 context_token_budget
+    # 统一为 12000（决策：不因有界而压缩上下文），字段保留便于将来分别调参。
     unbounded_context_token_budget: int = 12000
 
 
@@ -444,7 +449,7 @@ class RetrievalLoopConfig:
     """
 
     max_additional_searches: int = 6        # 检索循环补检次数上限（QA/DAG/resume 共用，2026-09-04 实测上调 1→3→6；no_gain/stop 自限，放行不等于必用）
-    max_results_per_search: int = 5         # 单次补检并入合并池的候选条数上限
+    max_results_per_search: int = 15        # 单次补检并入合并池的候选条数上限（主命中/评论各 15）
     decision_max_tokens: int = 512          # 决策 LLM max_tokens
     # 决策模型小模型优先（用户决策 2026-09-07）：decide_next_action 先用
     # intent_router 的 4B 小模型（复用其系统 key），格式非法时回退默认大模型。
@@ -592,7 +597,7 @@ def load_config() -> Config:
         ),
         retrieval=RetrievalConfig(
             top_n=int(os.getenv("RETRIEVAL_TOP_N", "5")),
-            candidate_n=int(os.getenv("RETRIEVAL_CANDIDATE_N", "100")),
+            candidate_n=int(os.getenv("RETRIEVAL_CANDIDATE_N", "50")),
             recency_top_n=int(os.getenv("RECENCY_TOP_N", "50")),
             refine_top_n=int(os.getenv("RETRIEVAL_REFINE_TOP_N", "20")),
             unbounded_top_n=int(os.getenv("RETRIEVAL_UNBOUNDED_TOP_N", "100")),
@@ -600,8 +605,8 @@ def load_config() -> Config:
             reference_display_limit=int(os.getenv("RETRIEVAL_REFERENCE_DISPLAY_LIMIT", "20")),
             rrf_k=int(os.getenv("RRF_K", "60")),
             rrf_vector_weight=float(os.getenv("RRF_VECTOR_WEIGHT", "0.6")),
-            rrf_bm25_weight=float(os.getenv("RRF_BM25_WEIGHT", "0.4")),
-            rrf_bm25_enabled=os.getenv("RRF_BM25_ENABLED", "false").lower() == "true",
+            rrf_bm25_weight=float(os.getenv("RRF_BM25_WEIGHT", "0.2")),
+            rrf_bm25_enabled=os.getenv("RRF_BM25_ENABLED", "true").lower() == "true",
             rrf_bm25_top_n=int(os.getenv("RRF_BM25_TOP_N", "60")),
             rrf_bm25_rerank_floor=_parse_float_env(os.getenv("RRF_BM25_RERANK_FLOOR"), 0.25),
             rrf_comment_weight=float(os.getenv("RRF_COMMENT_WEIGHT", "0.3")),
@@ -685,7 +690,7 @@ def load_config() -> Config:
             solve_thinking_budget=int(os.getenv("CREATIVE_SOLVE_THINKING_BUDGET", "0")),
         ),
         generation=GenerationConfig(
-            context_token_budget=int(os.getenv("CONTEXT_TOKEN_BUDGET", "3000")),
+            context_token_budget=int(os.getenv("CONTEXT_TOKEN_BUDGET", "12000")),
             synthesize_token_budget=int(os.getenv("SYNTHESIZE_TOKEN_BUDGET", "15000")),
             synthesize_max_tokens=int(os.getenv("SYNTHESIZE_MAX_TOKENS", "6144")),
             creative_context_token_budget=int(os.getenv("CREATIVE_CONTEXT_TOKEN_BUDGET", "12000")),
@@ -725,7 +730,7 @@ def load_config() -> Config:
         ),
         retrieval_loop=RetrievalLoopConfig(
             max_additional_searches=int(os.getenv("RETRIEVAL_LOOP_MAX_ADDITIONAL_SEARCHES", "6")),
-            max_results_per_search=int(os.getenv("RETRIEVAL_LOOP_MAX_RESULTS_PER_SEARCH", "5")),
+            max_results_per_search=int(os.getenv("RETRIEVAL_LOOP_MAX_RESULTS_PER_SEARCH", "15")),
             decision_max_tokens=int(os.getenv("RETRIEVAL_LOOP_DECISION_MAX_TOKENS", "512")),
             decision_small_model_enabled=os.getenv("RETRIEVAL_LOOP_SMALL_MODEL", "true").lower() == "true",
             per_search_deadline_s=int(os.getenv("RETRIEVAL_LOOP_PER_SEARCH_DEADLINE_S", "15")),

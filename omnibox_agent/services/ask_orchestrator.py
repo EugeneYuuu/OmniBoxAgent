@@ -182,17 +182,22 @@ def retrieve_candidates(
     want_classify = getattr(qu_result, "want_classify", False)
     limit_count = getattr(qu_result, "limit_count", None)
 
-    # ── 精召回 topk（第二阶段：排序后截取）──
-    # 两档 topk（用户指令）：
-    #   粗召回（candidate_n，向量召回阶段）= 50~100
-    #   精召回（排序后截取）= 20~50（cfg.refine_top_n）
-    # 顺序务必是"先召回全集/全库 → 排序 → 再精截取"，而非"先粗截取后排序"
+    # ── eff_top_n（2026-09 起仅作 recall_meta 元数据，不再约束输送数量）──
+    # 粗召回（candidate_n，向量召回阶段）= 50（recency/存在/计数同为 50；
+    #   时间列举/分类等按查询类型抬升，见下方分支）
+    # ⚠️ 输送数量已不受 eff_top_n / refine_top_n / finalize_max_items 硬顶限制
+    #   （2026-09 决策：有界/无界均不限数量）：主命中由收口层 rerank 后的
+    #   combo 相对截断（rerank_combo_cutoff，保留 combo ≥ max×cutoff，无固定条数）
+    #   把关，最终体积由 fit_budget token 收口；唯一仍生效的条数约束是用户
+    #   显式 limit_count（此时 eff_top_n=limit_count）。
+    # 顺序务必是"先召回全集/全库 → 排序 → 再按 limit_count（如有）截取"，
+    # 而非"先粗截取后排序"
     # （否则刚收藏的项目会在语义粗截时被挤掉，时间排序救不回）。
     # 时间列举（recency/时间窗）：纯时间列举已全库抬成 candidate_n（上方块）；
-    #     带主题的时间列举保持主题候选预算，二者排序后都按精召回 topk 截取。
-    #   分类(want_classify) / 聚合 / 分析（非显式限定）：宽阔召回不精截，
-    #     由门控 + token 预算收口（分类需全量分组、分析需全范畴）。
-    #   用户问题自带条数（limit_count，如"给我10条"）优先级最高，覆盖精召回默认。
+    #     带主题的时间列举保持主题候选预算（时间窗过滤后即其全集）。
+    #   分类(want_classify) / 聚合 / 分析（非显式限定）：宽阔召回不限数量，
+    #     由组合分截断 + token 预算收口（分类需全量分组、分析需全范畴）。
+    #   用户问题自带条数（limit_count，如"给我10条"）优先级最高，是唯一数量硬顶。
     if limit_count and limit_count > 0:
         candidate_n = max(candidate_n, limit_count)
         eff_top_n = limit_count
@@ -403,17 +408,15 @@ def retrieve_pipeline(
     pool = retrieve_candidates(qu_result, account_ids, request_input, cfg)
     fused = pool.items
     search_query = pool.recall_meta["search_query"]
-    eff_top_n = pool.recall_meta["eff_top_n"]
     time_listing = pool.recall_meta["time_listing"]
     total_count = pool.recall_meta["total_count"]
     limit_count = pool.recall_meta["limit_count"]
     want_classify = getattr(qu_result, "want_classify", False)
 
     if not time_listing:
-        # ── 精召回（rerank）：RRF 融合 + LT 软加权 + 排序之后、eff_top_n 截取之前 ──
+        # ── 精召回（rerank）：RRF 融合 + LT 软加权 + 排序之后 ──
         # 门控（RAG_TWO_STAGE_RETRIEVAL_DESIGN.md §2）——精排覆盖所有语义检索，
-        # 无论是否显式指定条数；「没指定条数」同样精排、只是下游 eff_top_n=None
-        # 不截断（全量返回）。仅排除：
+        # 无论是否显式指定条数；「没指定条数」同样精排。仅排除：
         #   1. COUNT / EXIST_CHECK（计数/存在检查，结果只取 total_count，精排无意义）
         #   2. want_classify（分类需全量分组，精排会卷乱分组）
         # 时间列举（time_listing）由外层 if 排除（走时间排序分支，不进精排）。
@@ -479,7 +482,6 @@ def retrieve_pipeline(
                     # （0.36~0.65），绝对阈值 0.02 挡不住泛化 query 的无关尾
                     # （无关 rerank 也 0.9 假高）；固定条数无法随池规模自适应。
                     # 保留 combo ≥ max(combo) × rerank_combo_cutoff，5 query
-                    # 实测保留 7~16 条、无关混入 ≈ 1 条。
                     cutoff = float(cfg.rerank_combo_cutoff)
                     if cutoff > 0:
                         # ⚠️ 剔除后直接以 ordered 为准：追加 rest 会把被过滤的
@@ -526,16 +528,17 @@ def retrieve_pipeline(
         pn = item.get("platform_name") or item.get("platform") or "unknown"
         platform_dist[pn] = platform_dist.get(pn, 0) + 1
 
-    # 不限制 topK（eff_top_n=None）时返回全部召回，由门控 + token 预算收口。
-    # 有界模式（用户指定条数）下：主通道按 eff_top_n 截断；评论补充通道
-    # 不截断、附加在主命中之后（用户指令：评论向量不要限制 top-k）。
-    if eff_top_n is None:
-        top_n = fused
-    else:
+    # 输送数量不再按 eff_top_n / refine_top_n / finalize_max_items 截断
+    # （2026-09 决策：有界/无界均不限输送数量）：主命中已由上方组合分相对截断
+    # 把关，仅当用户显式条数（limit_count）时按此截断；评论补充通道不截断、
+    # 附加在主命中之后（用户指令：评论向量不要限制 top-k）。
+    if limit_count and limit_count > 0:
         top_n = (
-            [it for it in fused if not it.get("is_comment_match")][:eff_top_n]
+            [it for it in fused if not it.get("is_comment_match")][:int(limit_count)]
             + [it for it in fused if it.get("is_comment_match")]
         )
+    else:
+        top_n = fused
     top_ids = [item["content_id"] for item in top_n]
     content_details = get_content_by_ids(top_ids, account_ids)
     content_map = {c["id"]: c for c in content_details}
@@ -573,7 +576,7 @@ def retrieve_pipeline(
 def _rerank_score_histogram(items: list[dict], label: str) -> None:
     """打一份精排分数分布（诊断用）：按 relevance_score 分桶统计。
 
-    观测阈值/相对截断砍掉的分段，用于调参（RE_RANK_THRESHOLD / KEEP_TOP_N）。
+    观测组合分相对截断（rerank_combo_cutoff）砍掉的分段，用于调参。
     """
     if not items:
         return
@@ -608,8 +611,7 @@ def filter_by_combo_cutoff(
     决定是否调用本函数）。cutoff ≤ 0 视为停用。
 
     相对截断替代绝对阈值（rerank_threshold）+ 固定 top N（rerank_keep_top_n）
-    的原因见 retrieve_pipeline 精排块注释；5 query 实测（巴厘岛/上海面/
-    蔚来/巴厘岛美食/塞尔达）保留 7~16 条、无关混入 ≈ 1 条。
+    的原因见 retrieve_pipeline 精排块注释；
 
     Returns:
         (kept, dropped)
@@ -683,7 +685,7 @@ def finalize_retrieval(
     generation_cfg: Any = None,
     *,
     initial_total_count: int | None = None,
-    eff_top_n: int | None = None,
+    limit_count: int | None = None,
     user_id: str = "",
     fit_budget_field: str | None = None,
     top_k_complete: int | None = None,
@@ -697,9 +699,11 @@ def finalize_retrieval(
     按分数截断 → **一次**详情加载（SQL）→ **一次** fit_budget
     （详情富化之后）→ 构造输出。
 
-    - 评论命中不进全局重排、截断后附尾、不受上限约束（§4 不变量，验收 #20）；
+    - 评论命中不进全局重排、截断后附尾、不受条数上限约束（§4 不变量，验收 #20）；
     - total_count 保留首次检索统计值（§5.3，禁止跨轮累加）；
-    - 截断上限 = min(eff_top_n（有界查询）, finalize_max_items)，约束 SQL 行数；
+    - 数量截断仅剩用户显式条数 limit_count；eff_top_n / refine_top_n /
+      finalize_max_items 的 20/50 内部硬顶已移除（2026-09 决策：有界/无界均不限
+      输送数量，由组合分相对截断 + fit_budget token 收口）；
     - user_id：话题检索记忆微调属主（user_code），空则跳过微调。
 
     candidates：合并候选（按轮次顺序排列；各项可带 _loop_round / _pool_ranks）。
@@ -787,11 +791,11 @@ def finalize_retrieval(
         except Exception:  # noqa: BLE001 —— 微调 best-effort
             pass
 
-    # 3. 截断（非评论）：用户条数限制优先，再受收口上限约束；评论附尾不受限
-    cap = int(get_config().retrieval_loop.finalize_max_items)
-    if eff_top_n is not None:
-        cap = min(int(eff_top_n), cap)
-    mains = mains[:cap]
+    # 3. 截断（非评论）：仅用户显式条数（limit_count）生效——20/50 内部数量
+    #    硬顶已移除（2026-09 决策：有界/无界都不限输送数量，主命中质量由上方
+    #    组合分相对截断把关，最终体积由 fit_budget token 收口）。评论附尾不受限。
+    if limit_count and limit_count > 0:
+        mains = mains[:int(limit_count)]
     final_items = mains + comments
 
     # 4. 统计：total_count 保留首次检索统计值（§5.3）；平台分布按最终集合重算
@@ -811,13 +815,16 @@ def finalize_retrieval(
     # 6. 唯一一次 fit_budget（从 RetrieveStep 迁入；预算选择与现状语义一致，
     #    失败保留全量——与现状 fail-open 一致）
     if fit_budget_field is not None:
-        # 组件化（规格 §3.3）：调用方注入预算档（DAG 用 creative_context_token_budget）；
-        # QA 不传 → 走下方现状选择逻辑，逐字节不变。
+        # 组件化（规格 §3.3）：调用方注入预算档（DAG 用 creative_context_token_budget）。
         budget = int(getattr(generation_cfg, fit_budget_field))
-    elif not original_qu.explicit_limit or want_classify:
-        budget = generation_cfg.unbounded_context_token_budget
     else:
-        budget = generation_cfg.context_token_budget
+        # 2026-09 决策：有界/无界 token 统一 12000（不因有界而压缩上下文）；
+        # 分支保留读取各自字段，便于将来再分离调参。
+        budget = (
+            generation_cfg.unbounded_context_token_budget
+            if not original_qu.explicit_limit or want_classify
+            else generation_cfg.context_token_budget
+        )
     try:
         from omnibox_agent.services.quality_gate import fit_budget
         _fit_kwargs: dict = {}
@@ -857,7 +864,7 @@ def _rrf_fusion(
     qu_tags: list[str],
     k: int = 60,
     vector_weight: float = 0.6,
-    bm25_weight: float = 0.4,
+    bm25_weight: float = 0.2,
     comment_results: list[dict] | None = None,
     comment_weight: float = 0.3,
     tag_boost_factor: float = 0.15,

@@ -10,7 +10,7 @@
 
 级联（阶段二）：
   - L1：始终跑 query_understanding._rule_parse 产出 slots 基线（高置信路径 /
-        兜底用）；纯寒暄由 L1 规则命中即终局（不检索、不调 LLM）。
+        兜底用）；纯寒暄由 L1 规则（含扩集）命中即终局：不检索、识别零 LLM——寒暄语仍由调用方 generate_greeting 做一次轻量生成（失败回退默认模板）；规则漏判的寒暄照常进 L2/L3，模型判 GREETING 即终局。
   - L2：intent_router 系统 key 小模型（Qwen3.5-4B）做高置信拦截，
         conf ≥ 接受阈值 → 直接路由（合并 L2 route + L1 slots）。
   - L3：平台统一大模型，合并 judge+classify+QU 判定，一次输出
@@ -149,9 +149,10 @@ def _rule_is_greeting(query: str) -> bool:
     return True
 
 
-# L2/L3 层寒暄扩集：覆盖 L1 严格规则漏判、但明显「无检索诉求」的寒暄——助手元信息
-# 询问 / 娱乐陪伴 / 情绪倾诉 / 无收藏诉求的观点闲聊 / 话题切换。命中即视为 greeting，
-# 用于在 L2、L3 边界兜底，避免被误路由到 ask/dag 触发无谓检索（对应四管线测试 g12–g20）。
+# 寒暄扩集规则（实际在 recognize_intent 的 L1 段短路，见 _rule_is_greeting_extended）：
+# 覆盖 L1 严格规则漏判、但明显「无检索诉求」的寒暄——助手元信息询问 / 娱乐陪伴 /
+# 情绪倾诉 / 无收藏诉求的观点闲聊 / 话题切换。命中即视为 greeting，进入 L2/L3 之前
+# 零成本短路，避免被误路由到 ask/dag 触发无谓检索（对应四管线测试 g12–g20）。
 # 仅作「无检索意图」的强信号，不替代 L1 严格规则（L1 仍零成本优先命中）。
 _GREETING_EXT_RE = [
     # 助手元信息询问
@@ -189,9 +190,11 @@ _RETRIEVAL_HINT_RE = re.compile(
 
 
 def _rule_is_greeting_extended(query: str) -> bool:
-    """L2/L3 层寒暄扩集识别：覆盖 L1 严格规则漏判的明显寒暄，且无任何检索意图。
+    """寒暄扩集识别：覆盖 L1 严格规则漏判的明显寒暄，且无任何检索意图。
 
-    仅用于 L2/L3 边界的 greeting 兜底，不替代 L1 零成本严格规则。
+    实际调用点在 recognize_intent 的 L1 段（进 L2/L3 之前，source=l1_greeting）；
+    L2/L3 分支对同一规则保留调用作防御兜底（因 L1 命中即返回，理论上冗余）。
+    识别零 LLM——不替代 L1 零成本严格规则。
     """
     q = (query or "").strip().lower()
     if not q:
@@ -924,7 +927,7 @@ async def recognize_intent(
     """统一意图识别器（阶段二：L1 规则 ∥ L2 小模型 →（低置信才）L3 大模型）。
 
     级联执行（技术方案 §3 / §12.3 阶段二）：
-      - L1 寒暄快筛命中 → 终局 greeting（不检索、不调 LLM、不调 L2）。
+      - L1 寒暄快筛命中 → 终局 greeting（不检索、不调 L2；识别零 LLM——寒暄语仍由调用方 generate_greeting 生成一次，失败回退默认模板）。
       - L1 确定性意图（count/exist/list 固定话术）→ 直接路由 ask（丢弃 L2）。
       - L1 标记「疑似指代」或「无确定信号」→ 跑 L2（系统 key 小模型）。
           · L2 conf ≥ intent_l2_accept → 合并 L2 route + L1 slots（若含
@@ -943,7 +946,7 @@ async def recognize_intent(
 
     q = (query or "").strip()
 
-    # L1 寒暄快筛：命中即终局（不检索、不调 LLM、不调 L2）
+    # L1 寒暄快筛：命中即终局（不检索、不调 L2；识别零 LLM——寒暄语仍由调用方 generate_greeting 生成一次，失败回退默认模板）
     if _rule_is_greeting(q):
         log.info("Unified intent (L1 greeting): %r", q[:40])
         return UnifiedIntentResult(
@@ -958,7 +961,8 @@ async def recognize_intent(
         )
 
     # L1 寒暄扩集：覆盖严格规则漏判、但明显无检索诉求的寒暄（助手元信息 / 娱乐陪伴 /
-    # 观点闲聊 / 话题切换）→ 同样零成本终局 greeting，不进 L2/L3。关键：必须在下方
+    # 观点闲聊 / 话题切换）→ 识别零 LLM 即终局 greeting，不进 L2/L3（应答仍由
+    # 调用方 generate_greeting 生成一次，失败回退默认模板）。关键：必须在下方
     # L1 确定性判定之前拦截——否则「你是谁」会被 _rule_parse 判为 GENERAL_LIST、
     # 经 _rule_l1_decide 误路由到 ask，触发无谓检索（对应四管线 g12–g20）。
     if _rule_is_greeting_extended(q):

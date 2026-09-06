@@ -1,10 +1,11 @@
-"""BM25 补召回通道（实验性，RRF_BM25_ENABLED 默认关）。
+"""BM25 补召回通道（RRF_BM25_ENABLED 默认开）。
 
 设计（对比实验结论）：
   - BM25 只作「补召回」：独立于向量召回，对用户全文做词频检索，把向量池外 /
     弱召回但关键词精确命中的条目补进候选池。
-  - 语料与向量化同一份文本：优先用 ChromaDB 的 document（title + 正文），
-    未向量化条目回退 MySQL 的 title（无正文可用）。
+  - 语料与向量化同一份文本（标题/正文/媒体全覆盖）：按 content
+    聚合 Chroma 的 main（title+正文）与 media（媒体解析）document，过滤"图片/
+    视频下载失败"等占位文本；未向量化 / 仅评论向量的条目回退 MySQL title。
   - 不主导排序、不参与抬高组合分截断线（护栏在 ask_orchestrator 收口层）。
   - 分词用 jieba（项目已依赖），BM25 用标准 k1=1.5 / b=0.75。
 """
@@ -26,6 +27,19 @@ log = logging.getLogger(__name__)
 _K1 = 1.5
 _B = 0.75
 _PUNCT = set("，。！？、；：\"\"''…（）【】《》.,!?;:()[]-—\u3000 ")
+# 解析失败/占位类 document（图片下载失败等）不进入 BM25 语料，否则会被当正文
+# 索引成噪声命中。只过滤明确失败标记，不误伤正常正文。
+_FAILED_MARKERS = (
+    "[IMAGE_DOWNLOAD_FAILED]", "下载图片失败", "图片下载失败", "分析图片时出错",
+    "解析图片时出错", "图片解析失败", "视频解析失败", "下载视频失败",
+)
+
+
+def _is_failed_doc(doc: str) -> bool:
+    d = (doc or "").strip()
+    if not d:
+        return True
+    return any(m in d for m in _FAILED_MARKERS)
 
 
 def tokenize(text: str) -> list[str]:
@@ -34,16 +48,22 @@ def tokenize(text: str) -> list[str]:
 
 
 def load_corpus(user_id: str, account_ids: list[str]) -> list[dict]:
-    """构建 BM25 语料：和向量化同一份文本。
+    """构建 BM25 语料：覆盖所有向量文本（标题 / 正文 main / 媒体 media）。
 
-    1) ChromaDB document（title + 正文，向量化用的就是它）——全文；
-    2) MySQL 里未向量化的条目回退 title（无正文可用）。
+    无论向量还是 BM25，检索都要覆盖同一份全部文本——
+    向量侧 vec_main=embed(title+正文)、vec_media=embed(媒体解析)，两路都检索；
+    BM25 语料与之对齐：
+      1) Chroma 行按 content_id 聚合：title 取行 metadata；正文片段取
+         vec_type ∈ {main, media} 且非失败占位（图片下载失败等）的 document，
+         多条去重保序拼接（不再后写覆盖）；comments 行不进语料（评论走独立
+         补充通道，未覆盖条目由第 2 步 title 兜底）；
+      2) MySQL title 兜底：Chroma 未覆盖的条目（未向量化 / 仅评论向量）用 title 补。
 
     Returns: [{content_id, text, title, collected_at}]
     """
     corpus: dict[int, dict[str, Any]] = {}
 
-    # 1) Chroma documents（全文）
+    # 1) Chroma documents（main=title+正文 / media=媒体解析），按 content 聚合
     try:
         from omnibox_agent.services.chroma_store import get_named_collection
         coll = get_named_collection(get_config().chroma.collection_name)
@@ -54,17 +74,27 @@ def load_corpus(user_id: str, account_ids: list[str]) -> list[dict]:
             cid = m.get("content_id")
             if cid is None:
                 continue
+            vt = str((m.get("vec_type") or ""))
+            if vt not in ("main", "media"):
+                continue
+            doc_text = (doc or "").strip()
+            if _is_failed_doc(doc_text):
+                doc_text = ""
             cid = int(cid)
-            corpus[cid] = {
-                "content_id": cid,
-                "text": (doc or "").strip(),
-                "title": (m.get("title") or "").strip(),
-                "collected_at": str(m.get("collected_at") or ""),
-            }
+            entry = corpus.setdefault(cid, {
+                "content_id": cid, "title": "", "collected_at": "", "texts": [],
+            })
+            title = str(m.get("title") or "").strip()
+            if title and not entry["title"]:
+                entry["title"] = title
+            if m.get("collected_at") and not entry["collected_at"]:
+                entry["collected_at"] = str(m.get("collected_at"))
+            if doc_text and doc_text not in entry["texts"]:
+                entry["texts"].append(doc_text)
     except Exception as e:
         log.warning("bm25 chroma corpus load failed: %r", e)
 
-    # 2) MySQL title 兜底（未向量化条目）
+    # 2) MySQL title 兜底（Chroma 未覆盖条目：未向量化 / 仅评论向量）
     if account_ids:
         session = get_session()
         try:
@@ -77,14 +107,27 @@ def load_corpus(user_id: str, account_ids: list[str]) -> list[dict]:
                 if cid not in corpus:
                     corpus[cid] = {
                         "content_id": cid,
-                        "text": (r[1] or "").strip(),
                         "title": (r[1] or "").strip(),
                         "collected_at": str(r[2] or ""),
+                        "texts": [],
                     }
         finally:
             session.close()
 
-    return list(corpus.values())
+    # 文本 = 标题 + 各 vec 片段（保序，含标题可被词频精确命中）
+    out: list[dict] = []
+    for cid, e in corpus.items():
+        parts: list[str] = []
+        if e.get("title"):
+            parts.append(e["title"])
+        parts.extend(e.get("texts") or [])
+        out.append({
+            "content_id": cid,
+            "text": "\n".join(parts),
+            "title": e.get("title") or "",
+            "collected_at": e.get("collected_at") or "",
+        })
+    return out
 
 
 def bm25_search(query: str, corpus: list[dict], top_n: int = 60) -> list[dict]:

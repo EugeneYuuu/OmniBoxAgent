@@ -138,7 +138,7 @@ async def _recall_with_qu(c: dict, qu: Any, query: str) -> list[dict]:
     from omnibox_agent.services.ask_orchestrator import retrieve_candidates
 
     loop_cfg = c.get("loop_cfg")
-    cap_n = int(getattr(loop_cfg, "max_results_per_search", 5)) if loop_cfg else 5
+    cap_n = int(getattr(loop_cfg, "max_results_per_search", 15)) if loop_cfg else 15
     ri = {**(c.get("request_input") or {}), "query": query}
     ri.pop("_conv_resolved_query", None)
 
@@ -369,7 +369,7 @@ async def _exec_expand_related(args: dict, context: dict | None) -> str:
     c = context or {}
     base_qu = c["base_qu"]
     loop_cfg = c.get("loop_cfg")
-    cap_n = int(getattr(loop_cfg, "max_results_per_search", 5)) if loop_cfg else 5
+    cap_n = int(getattr(loop_cfg, "max_results_per_search", 15)) if loop_cfg else 15
     anchor = int(args.get("anchor_content_id") or 0)
     limit = min(int(args.get("limit") or cap_n), cap_n)
     canonical = {"anchor_content_id": anchor, "limit": limit}

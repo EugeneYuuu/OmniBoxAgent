@@ -283,7 +283,7 @@ class RetrieveStep(PipelineStep):
                 self._config.retrieval,
                 self._config.generation,
                 initial_total_count=loop_state.initial_total_count,
-                eff_top_n=recall_meta.get("eff_top_n"),
+                limit_count=recall_meta.get("limit_count"),
                 user_id=ctx.input.get("user_id", "") or "",
             )
         except asyncio.CancelledError:

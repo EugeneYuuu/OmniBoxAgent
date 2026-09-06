@@ -290,8 +290,10 @@ async def ask_stream(request: AskRequest, raw_request: Request):
             }}, ensure_ascii=False) + "\n"
 
             # ── L1 寒暄快筛（阶段一 · 统一意图识别器，§1.5）──
-            # 纯寒暄由 L1 规则命中即终局：不检索、不初始化记忆、不调 LLM，
+            # 纯寒暄由 L1 规则命中即终局：不检索、不初始化记忆、识别不调 LLM，
             # 接取消逻辑（ensure_future + finally 取消），直接下发 greeting 事件。
+            # ⚠️ 应答仍调一次 generate_greeting（轻量生成寒暄语+建议，失败回退
+            # _DEFAULT_GREETING 默认模板）——寒暄是识别零 LLM，不是全链路零 LLM。
             # 记忆初始化（mem_task）在其后才启动，避免空跑 + finally 误 teardown（§12.4 #4）。
             _is_greeting = (
                 not request.clarify_session_id

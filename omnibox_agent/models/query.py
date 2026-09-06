@@ -25,11 +25,11 @@ class QueryUnderstandingResult(BaseModel):
     time_range_end: datetime | None = None
     platform: str | None = None
     tags: list[str] = Field(default_factory=list)
-    # True only when the user explicitly asked for a bounded result:
-    #   - intent == COUNT ("多少/几个")  OR
-    #   - an explicit time window was given ("最近一周"/"上个月")
-    # When False, retrieval runs in "unbounded" mode (wide recall for
-    # aggregation / summary queries) instead of the hard top_n cap.
+    # True when the user expects a bounded result（与 _rule_parse / LLM parse 同口径）：
+    #   - intent ∈ {COUNT, EXIST_CHECK}（"多少/几个"/"有没有"）
+    #   - 显式时间窗（"最近一周"/"上个月"，规则兜底强制）
+    #   - 显式条数 limit_count（"给我10条"）
+    # False → unbounded mode（wide recall for aggregation / summary / classify queries）
     explicit_limit: bool = False
 
     # 用户显式指定的结果条数（如 "给我10条" / "推荐3个" / "前5篇"）。
