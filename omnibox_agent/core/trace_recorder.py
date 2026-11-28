@@ -137,8 +137,17 @@ class TraceRecorder:
         self.route: str | None = None          # ask | dag
         self.complexity: str | None = None     # simple | complex
         self.rounds: int | None = None         # complex 状态机轮数
+        # 最终答案文本（评估 L0/L2/L3 数据源；仅内存持有，随终态 UPDATE 落库）。
+        # 不参与任何生成/检索逻辑，写入失败不影响主流程（§评估零影响约束）。
+        self.answer: str | None = None
         self._seq = 0
         self._lock = threading.Lock()
+
+    def set_answer(self, text: str | None) -> None:
+        """记录最终答案文本（去重后仅保留一份，供离线答案质量评估使用）。"""
+        if not text:
+            return
+        self.answer = text
 
     def add_event(
         self,
@@ -183,6 +192,7 @@ class TraceRecorder:
             "query": self.query,
             "status": self.status,
             "error_msg": self.error_msg,
+            "answer": self.answer,
             "llm_calls": self.llm_calls,
             "duration_ms": int(time.time() * 1000) - self.started_at_ms,
             "started_at_ms": self.started_at_ms,
@@ -261,6 +271,23 @@ def trace_event(
         return True
     except Exception as e:
         log.warning("trace_event(%s) failed: %s", event, e)
+        return False
+
+
+def trace_set_answer(text: str | None) -> bool:
+    """把最终答案文本挂到当前请求的 recorder 上（评估埋点）。
+
+    与 trace_event 同款零侵入约定：try/except 全包、无活跃追踪时 no-op、
+    仅做一次内存赋值，绝不阻断主流程、不触碰生成/检索逻辑。
+    """
+    try:
+        r = _active_recorder.get()
+        if r is None or not text:
+            return False
+        r.set_answer(text)
+        return True
+    except Exception as e:
+        log.warning("trace_set_answer failed: %s", e)
         return False
 
 

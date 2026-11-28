@@ -26,13 +26,11 @@ def _extract_location_mentions(text: str) -> list[str]:
     if not text or "📍" not in text:
         return []
     found: list[str] = []
-    # 真实换行与字面 "\n"（部分入库文本未反转义）都作为行分隔
     for line in re.split(r"\\n|\n", text):
         idx = line.find("📍")
         if idx < 0:
             continue
         seg = line[idx:].strip().strip("· \t")
-        # 去掉话题标签与过长尾巴（定位行本身很短）
         seg = re.split(r"#[^#\s]*\[?话题", seg)[0].strip()
         if 1 < len(seg) <= 60 and seg not in found:
             found.append(seg)
@@ -49,7 +47,6 @@ def _parse_tags(tags_str: str) -> list[str]:
             return [str(t) for t in parsed]
     except (json.JSONDecodeError, TypeError):
         pass
-    # Try comma-separated
     return [t.strip() for t in tags_str.split(",") if t.strip()]
 
 
@@ -71,6 +68,7 @@ def build_system_prompt(
     total_count: int,
     platform_dist: dict[str, int],
     web_tools: bool = False,
+    count_fast_path: bool = False,
 ) -> str:
     """Build enhanced system prompt with retrieval context.
 
@@ -80,8 +78,6 @@ def build_system_prompt(
     """
     intent = qu_result.intent
 
-    # 注入当前时间（CST）：统一从 system_context 取（P0 收口）。回答 LLM 需要
-    # 知道"今天"是几号，才能判断条目收藏时间是否在今天/昨天/最近N天内。
     from omnibox_agent.services.system_context import time_fact
 
     if web_tools:
@@ -91,20 +87,15 @@ def build_system_prompt(
         parts = ["你是 用户收藏内容知识库智能助手，回答必须严格基于用户的私人收藏库。\n"]
     parts.append(time_fact())
 
-    # Retrieval stats
-    parts.append(f"【检索统计】共找到 {total_count} 条相关内容")
-    # 检索时间范围：用户明确给了时间窗（今天/最近一周等）时告知本次检索的
-    # 具体起止，LLM 据此核对条目收藏时间并组织回答。
+    if count_fast_path:
+        parts.append(f"【精确统计】共 {total_count} 条")
+    else:
+        parts.append(f"【检索统计】共找到 {total_count} 条相关内容")
     ts, te = qu_result.time_range_start, qu_result.time_range_end
     if ts is not None or te is not None:
         ts_s = ts.strftime("%Y-%m-%d %H:%M") if ts else "-"
         te_s = te.strftime("%Y-%m-%d %H:%M") if te else "-"
         parts.append(f"（检索时间范围：{ts_s} ~ {te_s}，仅返回该时间段内的收藏）")
-    # 平台分布展示规则：
-    #  - 用户明确排除平台分组（"不按平台分类"）→ 永不展示
-    #  - 用户要求按主题/标签/类型等非平台维度分类 → 不展示（避免带偏）
-    #  - 用户要求按平台分类，或只是普通计数/列举（无分类意图）→ 展示
-    # 这样普通"我有多少收藏"仍保留平台分布，但分类场景不再默认按平台带偏。
     show_platform_dist = (
         bool(platform_dist)
         and not getattr(qu_result, "exclude_platform", False)
@@ -118,7 +109,6 @@ def build_system_prompt(
         parts.append(f"（平台分布: {dist_str}）")
     parts.append("\n")
 
-    # Items
     if top_items:
         parts.append("【召回到的相关条目】\n")
         for i, item in enumerate(top_items):
@@ -128,72 +118,47 @@ def build_system_prompt(
             platform = detail.get("platform_name") or item.get("platform_name", "")
             author = detail.get("author_name") or item.get("author_name", "")
             summary = detail.get("summary") or item.get("summary") or ""
-            collected = item.get("collected_at", "")
+            collected_value = item.get("collected_at", "")
+            if hasattr(collected_value, "isoformat"):
+                try:
+                    collected = collected_value.isoformat(sep=" ")
+                except TypeError:
+                    collected = collected_value.isoformat()
+            else:
+                collected = str(collected_value or "")
             tags = item.get("tags", "")
 
-            # 📍 定位行单独提为字段（截断前从完整原文提取，防 400/300 截断
-            # 把靠后的定位行砍掉）：店名/地点完整正式名称常在摘要靠后
-            # （实测 江一刀 案例：标题不含店名，📍行在摘要第 156 字符，
-            # 作答模型扫标题后误判"收藏里没提过"，拿简称查高德零命中）
+            body = str(item.get("document") or "").strip()
+
             location_mentions = []
-            for _src in (summary,
-                         str(item.get("main_text") or ""),
-                         str(item.get("media_text") or "")):
+            for _src in (body, summary):
                 for _loc in _extract_location_mentions(_src):
                     if _loc not in location_mentions:
                         location_mentions.append(_loc)
 
-            # Truncate summary（400：小红书笔记常「先描述后📍定位」，
-            # 200 会把店名/地点等关键实体截掉——实测 江一刀 案例店名在
-            # 摘要 200 字符之后，模型看不到完整名称无法回填 amap 查询）
-            if len(summary) > 400:
-                summary = summary[:400]
-
-            # 向量库 document：media 向量的图片解析内容（价目表、菜品名等）
-            # 和 main 向量的正文。这些是向量库里实际嵌入的文本，比 MySQL summary
-            # 更完整（summary 可能为空），渲染进 prompt 让 LLM 能看到图片解析结果。
-            media_text = str(item.get("media_text") or "").strip()
-            main_text = str(item.get("main_text") or "").strip()
-            # main_text 和 summary 可能重复（都来自正文），只补充非重复部分
-            if main_text and main_text != summary and summary not in main_text:
-                if len(main_text) > 400:
-                    main_text = main_text[:400]
-            else:
-                main_text = ""
-            if media_text:
-                # 截断：单条 media document 可能含多张图解析，取前 300 字符
-                if len(media_text) > 300:
-                    media_text = media_text[:300]
-
-            # 评论区兜底检索：该条目正文未含问题答案语义（gate 判定无
-            # relevant、仅 topic_relevant）时附上的评论全文。答案可能
-            # 藏在评论区（如"地点在哪里"→评论里的地址），生成时须阅读。
             comments_text = str(item.get("comments_text") or "").strip()
 
-            # 评论补充命中：正文未直接匹配查询，仅评论区提及。标注出来，
-            # 让 LLM 知道该条目的正文可信度低于主/媒体命中。
             match_tag = "（评论补充命中：正文未直接匹配，仅评论区提及）" if item.get("is_comment_match") else ""
 
             parts.append(f"{i + 1}. [{platform} / @{author}] {title}{match_tag}")
             parts.append(f"  content_id: {cid}")
-            if summary:
+            if body:
+                parts.append(f"  正文: {body}")
+            elif summary:
                 parts.append(f"  摘要: {summary}")
             if location_mentions:
                 parts.append(f"  地点提及: {'；'.join(location_mentions[:3])}")
-            if main_text:
-                parts.append(f"  正文: {main_text}")
-            if media_text:
-                parts.append(f"  图片解析: {media_text}")
             if comments_text:
                 parts.append(f"  评论区: {comments_text}")
             if tags:
                 parts.append(f"  标签: {tags}")
             parts.append(f"  收藏时间: {collected[:10]}")
             parts.append("")
+    elif count_fast_path:
+        parts.append("【统计口径】本次只执行精确计数，不执行内容召回，也没有条目明细。\n")
     else:
         parts.append("【召回结果】未找到相关条目。\n")
 
-    # 分类标签分布：当用户要求分类且非平台维度时，作为分组提示提供给 LLM。
     tag_dist: dict[str, int] = {}
     for _it in top_items:
         _d = _lookup_detail(content_map, _it.get("content_id"))
@@ -203,7 +168,6 @@ def build_system_prompt(
                 tag_dist[_t] = tag_dist.get(_t, 0) + 1
     top_tags = sorted(tag_dist.items(), key=lambda x: -x[1])[:12]
 
-    # Intent-specific instructions
     parts.append("【回答要求】")
     parts.append("- 使用 Markdown 格式回答，遵循以下排版规范：")
     parts.append("  * 标题：用 `##` 作主标题，`###` 作子标题，不要跳级；单条回答最多两层标题")
@@ -230,6 +194,8 @@ def build_system_prompt(
         parts.append("- 如果 total_count = 0，说\"未在你的收藏中找到相关内容\"")
     elif intent == Intent.COUNT:
         parts.append(f"- 用户问数量：直接回答共 {total_count} 条")
+        if count_fast_path:
+            parts.append("- 只依据精确统计回答；不得描述检索、召回、未返回条目或检索失败")
         if getattr(qu_result, "exclude_platform", False):
             parts.append("- 用户要求不按平台分类：不要展示平台分布，改为按主题/标签/内容类型补充说明")
         else:
@@ -244,9 +210,6 @@ def build_system_prompt(
             parts.append("- 仅基于以上条目回答用户问题")
         parts.append("- 引用具体条目时，使用超链接格式 `[条目标题](content://content_id)` 而非纯序号标注")
         if not getattr(qu_result, "explicit_limit", False):
-            # Unbounded aggregation / analysis queries (e.g. 口味/菜系偏好分析):
-            # the whole召回集 reaches the LLM, so allow a fuller structured
-            # analysis instead of the 300-char terse cap.
             parts.append("- 这是分析/聚合类问题，请基于召回的条目进行结构化分析，"
                          "可用表格/列表归纳偏好与规律，篇幅以内容充分为准")
         else:
@@ -281,8 +244,6 @@ def build_system_prompt(
                          "回答前务必阅读这些评论内容，若答案在评论中请如实引用并注明\"来自该条目的评论区\"，"
                          "不要因正文缺失而回答\"没有相关信息\"")
 
-    # 分类指令：用户要求"将收藏分类"时，强制按主题/标签/内容类型分组，
-    # 并在明确"不按平台分类"时禁止平台分组（覆盖上面的平台偏向）。
     classify_inst = _classify_instruction(qu_result, top_tags)
     if classify_inst:
         parts.append(classify_inst)
@@ -321,7 +282,6 @@ def _classify_instruction(qu_result: "QueryUnderstandingResult", top_tags: list)
     if dim == "platform":
         return ("- 用户要求按【平台】对收藏分类。先给总数，再按平台分组列举"
                 "（可配合上方平台分布）。")
-    # 未指定维度：默认主题/标签，不要平台
     return ("- 用户要求对收藏**分类**但未指定维度。请默认按【主题/标签/内容类型】分组，"
             "不要按平台分组，也不要展示平台分布表。先给总数，再分类列举。" + tag_hint)
 
@@ -334,17 +294,14 @@ def apply_suffixes(system_prompt: str, ctx: Any) -> str:
     from omnibox_agent.services.skill_service import build_skill_instructions
     from omnibox_agent.services.session_store import session_memory_suffix
 
-    # §5.2：技能指令注入（非命中时 skills 为 None，行为不变）
     skills = ctx.artifacts.get("skills")
     if skills is not None and getattr(skills, "instructions", ""):
         system_prompt += build_skill_instructions(skills.instructions)
 
-    # 记忆系统：会话摘要注入 system prompt（§4.3）
     session_context = ctx.input.get("session_context")
     if session_context:
         system_prompt += session_memory_suffix(session_context)
 
-    # 长期记忆：L1 画像 + L2/L3 召回注入（§12.2）
     long_term = ctx.input.get("long_term")
     if long_term:
         from omnibox_agent.services.memory_manager import (
@@ -352,7 +309,6 @@ def apply_suffixes(system_prompt: str, ctx: Any) -> str:
         system_prompt += user_profile_suffix(long_term)
         system_prompt += recalled_memories_suffix(long_term)
 
-    # R10：会话指代查询的对应关系显式告知（否则 LLM 不理解"第三点"指什么）
     conv_resolved = (ctx.input.get("_conv_resolved_query") or "").strip()
     if ctx.input.get("_conv_referential") and conv_resolved:
         query = ctx.input.get("query", "")
@@ -388,27 +344,21 @@ def build_qa_messages(ctx: Any, web_tools: bool = False) -> tuple[str, list[dict
         total_count=retrieval.total_count,
         platform_dist=retrieval.platform_dist,
         web_tools=web_tools,
+        count_fast_path=bool(ctx.flags.get("count_fast_path")),
     )
     system_prompt = apply_suffixes(system_prompt, ctx)
 
-    # ---- 历史注入：IR 管线（LLM 边界翻译，双层消息 §4） ----
-    # session_context.recent 为 IR dict（含 kind/meta 富信息）；经
-    # to_agent_messages → convert_to_llm 翻译回 wire——text/clarify 透传为
-    # {role, content}，与改造前逐字节一致（golden 保证）。
     from omnibox_agent.services.message_pipeline import (
         convert_to_llm, to_agent_messages)
 
     messages = [{"role": "system", "content": system_prompt}]
     session_context = ctx.input.get("session_context")
     if session_context:
-        # 去掉 recent 末尾的当前 query（append_user 已把本轮 query 挂进树，
-        # 避免重复喂给 LLM；对齐 conversation 管线去重逻辑，pipeline.py §4.3）
         _recent = list(session_context.get("recent") or [])
         if _recent and _recent[-1].get("role") == "user" \
                 and (_recent[-1].get("content") or "").strip() == query.strip():
             _recent = _recent[:-1]
         messages.extend(convert_to_llm(to_agent_messages(_recent)))
-    # R10：会话指代查询无 session_context 时回退注入 history（最近 6 轮）
     if not session_context and ctx.input.get("_conv_referential"):
         _hist = [
             m for m in (ctx.input.get("history") or [])

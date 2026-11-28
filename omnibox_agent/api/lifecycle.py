@@ -9,12 +9,9 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-# ---- Harness singleton ----
 
 _harness: Any = None
 
-# ---- Ask 追踪事件批量 flush（docs/ask-trace-technical-design.md §3.3） ----
-# 数据清理由后端 @Scheduled 统一负责（§6），Agent 启动不清理。
 
 _trace_flush_task: asyncio.Task | None = None
 
@@ -47,7 +44,6 @@ def stop_trace_flush() -> None:
         _trace_flush_task = None
 
 
-# ---- Ask 追踪保留期清理（用户决策 2026-09-04：3 天到期删除，Agent 自清） ----
 
 _trace_cleanup_task: asyncio.Task | None = None
 
@@ -87,19 +83,15 @@ def get_harness():
         cfg = get_config()
         _harness = AgentHarness(cfg)
 
-        # Set up MCP if enabled
         mcp_manager = None
         if cfg.mcp.enabled:
             mcp_manager = McpManager()
 
-        # Set up SkillManager（SKILL 渐进式加载，docs/skill-support-design.md）
         skill_manager = None
         if cfg.skills.enabled:
             from omnibox_agent.skills.manager import SkillManager
             skill_manager = SkillManager(cfg.skills)
 
-        # Set up MemoryManager（会话记忆 + 长期记忆生命周期托管，harness 统一管理，
-        # MEMORY_HARNESS_INTEGRATION_DESIGN.md §4.4；构造条件 = 任一开关开启，默认两开）
         memory_manager = None
         if cfg.memory.enabled or cfg.memory.long_term_enabled:
             from omnibox_agent.services.memory_manager import MemoryManager
@@ -142,7 +134,6 @@ async def start_harness() -> dict[str, Any]:
 
     errors = []
 
-    # Verify MySQL connection (critical)
     try:
         from omnibox_agent.core.database import get_engine
         engine = get_engine()
@@ -155,26 +146,51 @@ async def start_harness() -> dict[str, Any]:
         log.error(msg)
         errors.append(msg)
 
-    # Verify ChromaDB (critical)
     try:
-        from omnibox_agent.services.chroma_store import get_collection
-        coll = get_collection()
-        log.info("ChromaDB collection '%s' ready, count=%s", coll.name, coll.count())
+        from omnibox_agent.services.chroma_store import (
+            active_collection_name,
+            ensure_collection_dimension,
+            resolve_collection,
+        )
+        coll = resolve_collection()
+        ensure_collection_dimension(None, cfg.embedding.dimension or None)
+        count = coll.count()
+        log.info(
+            "ChromaDB collection '%s' ready, count=%s (VECTOR_COLLECTION=%s)",
+            coll.name, count, active_collection_name(),
+        )
+        if count == 0:
+            log.warning(
+                "ChromaDB collection '%s' is EMPTY — 向量召回将全部为空。"
+                "先跑 scripts/backfill_chunks.py 回灌，或确认上游入库是否真的收到了正文"
+                "（只写标题的笔记按规范不产 chunk）。",
+                coll.name,
+            )
+            if getattr(cfg.chunking, "auto_backfill_on_empty", False):
+                import asyncio as _asyncio
+
+                from omnibox_agent.services.index_maintenance import (
+                    backfill_missing_notes,
+                )
+
+                _asyncio.create_task(
+                    backfill_missing_notes(
+                        limit=int(getattr(cfg.chunking, "auto_backfill_limit", 200) or 0)
+                    )
+                )
+                log.warning("empty collection → auto backfill scheduled (CHUNKING_AUTO_BACKFILL=on)")
     except Exception as e:
         msg = f"ChromaDB init failed: {e}"
         log.error(msg)
         errors.append(msg)
 
-    # Critical dependencies must be available
     if errors:
         return {"ok": False, "errors": errors}
 
-    # Start harness (agents + scheduler)
     harness = get_harness()
     try:
         await harness.start()
         log.info("AgentHarness started with %d agents", len(harness.agents))
-        # Ask 追踪：启动事件批量 flush 任务 + 保留期清理（3 天到期删除）
         start_trace_flush()
         start_trace_cleanup()
         return {"ok": True, "agents": len(harness.agents)}
@@ -186,7 +202,6 @@ async def start_harness() -> dict[str, Any]:
 async def stop_harness() -> None:
     """Stop harness gracefully."""
     global _harness
-    # Ask 追踪：停止 flush/清理任务
     stop_trace_cleanup()
     stop_trace_flush()
     if _harness is None:

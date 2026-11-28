@@ -8,6 +8,7 @@ Core flow:
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from typing import Any
@@ -15,35 +16,34 @@ from typing import Any
 from omnibox_agent.core.config import get_config
 from omnibox_agent.models.query import Intent, QueryUnderstandingResult
 from omnibox_agent.services.vector_search import vector_search
-# 二期 3.2：system prompt 渲染已收敛 services/context_builder.py（ContextBuilder）。
-from omnibox_agent.services.context_builder import (  # noqa: F401
+from omnibox_agent.services.context_builder import (
     _parse_tags,
     build_system_prompt as _build_system_prompt,
 )
 
 from omnibox_agent.services.retrieval_store import (
     count_with_filters,
+    count_with_filters_checked,
     get_content_by_ids,
+    list_content_by_filters,
 )
-# 组合分（rrf_score × rerank_score）定序是收口层唯一权威口径，fit_budget /
-# finalize / retrieve_pipeline / variant 池共用同一函数，避免各点口径漂移。
 from omnibox_agent.services.quality_gate import combo_score
+from omnibox_agent.chunking.tokenizer import count_tokens
+from omnibox_agent.services.time_filter import (
+    filter_items_by_time,
+    has_explicit_time_window,
+    normalize_time_bound,
+)
 
 log = logging.getLogger(__name__)
 
 CST = timezone(timedelta(hours=8))
 
-# ── 时间列举是否"带主题" ──
-# 纯时间列举（"最近收藏了什么/今天收藏的"）里没有实质主题词，语义召回抓不住
-# 刚收藏的条目，必须全库召回 + 按时间排，才能兜住新收藏。
-# 带主题的时间列举（"最近收藏的美食"）相反：主题约束优先于时间，得先靠语义
-# 召回收敛到主题候选，再在这些候选内按时间排——不能全库一股脑按时间堆，
-# 否则旧的美食会被刚收藏的无主题视频挤到更后面，主题维度被时间淹没。
 _COLLECTION_GENERIC_WORDS = {
     "收藏", "内容", "干货", "最近", "最新", "近期", "新收藏",
     "今天", "昨天", "前天", "本周", "这周", "上周", "本月",
     "上月", "这个月", "上个月", "一周", "一个月", "几天",
-    "多少", "几条", "几个", "哪些", "有什么",
+    "多少", "几条", "几个", "哪些", "有什么", "数量",
 }
 
 
@@ -59,24 +59,113 @@ def _has_meaningful_topic(qu_result: Any) -> bool:
     return any(w not in _COLLECTION_GENERIC_WORDS for w in kws)
 
 
+def _meaningful_keywords(qu_result: Any) -> list[str]:
+    return [
+        str(word).strip()
+        for word in (getattr(qu_result, "keywords", None) or [])
+        if str(word).strip() and str(word).strip() not in _COLLECTION_GENERIC_WORDS
+    ]
+
+
+_FILTERED_LIST_RE = re.compile(
+    r"都有哪些|有哪些|有什么|收藏了?什么|收藏了?哪些|列一下|列出|"
+    r"看看[^，。！？]{0,12}(?:收藏|内容)"
+)
+_LISTING_FILTER_WORDS = {
+    "我", "我的", "收藏", "内容", "东西", "视频", "短视频", "音视频",
+    "笔记", "帖子",
+    "全部", "所有", "一些", "都有", "哪些", "什么", "几", "条",
+    "最近", "一周", "这周", "本周", "本月", "上个月", "今天", "昨天",
+}
+
+
+def _has_meaningful_filtered_topic(qu_result: Any) -> bool:
+    """Whether a filtered listing still carries a real semantic topic."""
+    generic = set(_LISTING_FILTER_WORDS)
+    try:
+        from omnibox_agent.services.query_understanding import PLATFORM_ALIASES
+        generic.update(str(k).lower() for k in PLATFORM_ALIASES)
+        generic.update(str(v).lower() for v in PLATFORM_ALIASES.values())
+    except Exception:
+        pass
+    for word in getattr(qu_result, "keywords", None) or []:
+        value = str(word).strip().lower()
+        if not value or value in generic:
+            continue
+        residual = value
+        for term in sorted(generic, key=len, reverse=True):
+            if term:
+                residual = residual.replace(term, "")
+        if residual:
+            return True
+    return False
+
+
+def _should_use_filtered_listing(
+    query: str,
+    qu_result: QueryUnderstandingResult,
+) -> bool:
+    has_filter = bool(qu_result.platform) or has_explicit_time_window(qu_result)
+    if not has_filter or getattr(qu_result, "tags", None):
+        return False
+    if _has_meaningful_filtered_topic(qu_result):
+        return False
+    return (
+        qu_result.intent == Intent.GENERAL_LIST
+        or bool(_FILTERED_LIST_RE.search(query or ""))
+    )
+
+
+def rerank_skip_reason(
+    candidates: list[dict],
+    query: str,
+    cfg: Any,
+    *,
+    intent: Intent | None = None,
+    time_listing: bool = False,
+    want_classify: bool = False,
+) -> str:
+    """Return a deterministic skip reason, or ``""`` when rerank may run."""
+    if not cfg.rerank_enabled:
+        return "disabled"
+    if not cfg.rerank_api_key:
+        return "missing_api_key"
+    if intent in (Intent.COUNT, Intent.EXIST_CHECK):
+        return "count_or_exist"
+    if time_listing:
+        return "time_listing"
+    if want_classify:
+        return "classification"
+    if not str(query or "").strip():
+        return "empty_query"
+    if count_tokens(query) > 300:
+        return "query_too_long"
+    mains = [
+        item for item in (candidates or [])
+        if not item.get("is_comment_match")
+    ]
+    if len(mains) <= 1:
+        return "not_enough_main_candidates"
+    return ""
+
+
 
 from omnibox_agent.agent.context import RetrievalOutput
 
 
 def _enrich_fused_items(fused: list[dict], content_map: dict[int, dict]) -> None:
-    """就地富化 fused item：补 summary/content，并在 Chroma document 缺失时兜底。
+    """就地富化 fused item：补 summary/content，并在正文缺失时用 MySQL summary 兜底。
 
     - summary/content：来自 MySQL detail（str/int 双key 回退，BadCase#4 根因一）。
-    - document 兜底：正文(document/media_text/main_text)的唯一来源是 Chroma 向量库，
-      MySQL content_items 无这些列。当某 fused item 缺 document（索引未写 document /
-      media 向量未命中）时，用 MySQL summary 充作 document，保证下游（DAG sub_agent
-      读 document、QA 渲染）的正文字段恒非空——避免 document 空且 media 命中时
-      _build_section_prompt 的 `"".join(parts) or summary` 短路丢摘要正文。
+    - document 兜底：正文的唯一权威来源是 chunk 索引（`document` = parent 展开
+      后的正文，见 `chunk_retrieval.aggregate_chunk_hits`）；MySQL
+      `content_items` 无正文字段。当某条目正文缺失（索引未写 document /
+      parent 展开为空）时，用 MySQL summary 充作 document，保证下游（DAG
+      sub_agent 读 document、QA 渲染）的正文字段恒非空。
     """
     for item in fused:
         cid = item.get("content_id")
         detail = content_map.get(cid)
-        # str 数字 → int 回退（Chroma metadata 的 content_id 为 str，MySQL id 为 int）
         if detail is None and isinstance(cid, str) and cid.isdigit():
             detail = content_map.get(int(cid))
         if not detail:
@@ -86,6 +175,16 @@ def _enrich_fused_items(fused: list[dict], content_map: dict[int, dict]) -> None
         item.setdefault("content", summary)
         if not (item.get("document") or "").strip() and summary:
             item["document"] = summary
+
+
+def _orphan_hits() -> int:
+    """本次进程累计的孤儿命中数（命中 chunk 但 parent 已不在索引，被丢弃）。"""
+    try:
+        from omnibox_agent.services.chunk_retrieval import stats
+
+        return int(stats().get("orphan_hit", 0))
+    except Exception:
+        return 0
 
 
 @dataclass
@@ -118,9 +217,6 @@ def retrieve_candidates(
     if cfg is None:
         cfg = get_config().retrieval
 
-    # Defensive: query understanding may be missing (e.g. ParseStep failed
-    # non-critically and never wrote the artifact). Never let a None crash
-    # retrieval -- fall back to an empty understanding built from the query.
     if qu_result is None:
         log.warning("retrieve_pipeline: qu_result is None, using empty understanding")
         qu_result = QueryUnderstandingResult(
@@ -128,20 +224,26 @@ def retrieve_candidates(
         )
 
     favorite_only = request_input.get("favorite_only", True)
-    time_start = qu_result.time_range_start
-    time_end = qu_result.time_range_end
+    time_start = normalize_time_bound(qu_result.time_range_start)
+    time_end = normalize_time_bound(qu_result.time_range_end)
     platform = qu_result.platform
 
-    # R10：会话指代查询的检索词优先用 LLM 消解的 resolved_query（如
-    # 「第三点有哪些推荐的」→「AI/职场 相关收藏推荐」）——编号/指代在
-    # QU 的规则消解里不一定能解开，直接用消解词做向量检索最可靠。
     conv_resolved = (request_input.get("_conv_resolved_query") or "").strip()
     if conv_resolved:
         search_query = conv_resolved
     else:
         search_query = qu_result.embedding_query or qu_result.resolved_query or request_input.get("query", "")
 
-    # Determine candidate n
+    try:
+        from omnibox_agent.services.query_shape import shape_query
+
+        search_query = shape_query(
+            search_query,
+            max_tokens=int(getattr(cfg, "max_query_tokens", 512) or 512),
+        )
+    except Exception as e:
+        log.warning("query shaping skipped: %s", e)
+
     is_recency_or_exist = (
         qu_result.recency
         or qu_result.intent == Intent.EXIST_CHECK
@@ -149,20 +251,56 @@ def retrieve_candidates(
     )
     candidate_n = cfg.recency_top_n if is_recency_or_exist else cfg.candidate_n
 
-    # Useful flags shared by candidate sizing and final sort.
-    time_listing = qu_result.recency or qu_result.time_range_start or qu_result.time_range_end
+    time_listing = bool(qu_result.recency or time_start or time_end)
     has_topic = _has_meaningful_topic(qu_result)
+    want_classify = getattr(qu_result, "want_classify", False)
+    limit_count = getattr(qu_result, "limit_count", None)
 
-    # 时间列举查询的粗召回预算：
-    #  - 纯时间列举（无实质主题，如"最近收藏了什么"）：语义 top-k 选候选会把
-    #    "刚收藏但与泛问题语义不近"的条目截掉（实测新收藏排 71/73，进不了
-    #    top-50 候选），而下游的时间排序只能在候选集内重排，救不回被截断的
-    #    条目。故 n_results 抬到用户收藏总数（含时间窗/平台过滤），保证
-    #    "召回全集 → 按时间排序 → 门控/token 预算收口" 的顺序成立。
-    #  - 带主题的时间列举（如"最近收藏的美食"）：同样把召回预算抬到全量，
-    #    保证"散步在收藏库里的所有美食"都进候选池（不被语义 top-k 截掉）；
-    #    主题约束由下方排序块的"相关性地板"剪尾保证——时间排序只在这些
-    #    主题候选内进行，不会把最近收藏的无主题视频卷到最前。
+    if _should_use_filtered_listing(
+        request_input.get("query", "") or qu_result.resolved_query or "",
+        qu_result,
+    ):
+        count_result = count_with_filters_checked(
+            account_ids=account_ids,
+            time_start=time_start,
+            time_end=time_end,
+            platform=platform,
+            favorite_only=favorite_only,
+        )
+        if not count_result.ok:
+            raise RuntimeError(
+                f"filtered listing count unavailable: {count_result.error}")
+        rows = list_content_by_filters(
+            account_ids,
+            time_start=time_start,
+            time_end=time_end,
+            platform=platform,
+            limit=limit_count if limit_count and limit_count > 0 else None,
+        )
+        items: list[dict] = []
+        for rank, row in enumerate(rows):
+            item = dict(row)
+            item["channel"] = "filtered_listing"
+            item["score"] = 1.0 / (rank + 1)
+            item["rrf_score"] = 1.0 / (rank + 1)
+            item["_pool_ranks"] = [rank]
+            item["_loop_round"] = 0
+            items.append(item)
+        return CandidatePool(items=items, recall_meta={
+            "search_query": search_query,
+            "eff_top_n": limit_count,
+            "time_listing": bool(time_start or time_end),
+            "total_count": count_result.total,
+            "limit_count": limit_count,
+            "filtered_listing": True,
+            "platform_dist": count_result.platform_dist,
+            "applied_filters": {
+                "platform": platform,
+                "time_start": time_start.isoformat() if time_start else None,
+                "time_end": time_end.isoformat() if time_end else None,
+            },
+        })
+
     if time_listing:
         full_count = count_with_filters(
             account_ids=account_ids,
@@ -174,30 +312,6 @@ def retrieve_candidates(
         if full_count > 0:
             candidate_n = max(candidate_n, full_count)
 
-    # Unbounded mode: the user did NOT ask for a specific count or time window.
-    # Aggregation / summary queries want breadth (the whole主题范畴), not a
-    # hard top_n cap. Widen recall and the fusion truncation accordingly.
-    # Also force unbounded when the user asks to classify the collection
-    # ("将收藏分类") — classification needs the whole set, not a top_n slice.
-    want_classify = getattr(qu_result, "want_classify", False)
-    limit_count = getattr(qu_result, "limit_count", None)
-
-    # ── eff_top_n（2026-09 起仅作 recall_meta 元数据，不再约束输送数量）──
-    # 粗召回（candidate_n，向量召回阶段）= 50（recency/存在/计数同为 50；
-    #   时间列举/分类等按查询类型抬升，见下方分支）
-    # ⚠️ 输送数量已不受 eff_top_n / refine_top_n / finalize_max_items 硬顶限制
-    #   （2026-09 决策：有界/无界均不限数量）：主命中由收口层 rerank 后的
-    #   combo 相对截断（rerank_combo_cutoff，保留 combo ≥ max×cutoff，无固定条数）
-    #   把关，最终体积由 fit_budget token 收口；唯一仍生效的条数约束是用户
-    #   显式 limit_count（此时 eff_top_n=limit_count）。
-    # 顺序务必是"先召回全集/全库 → 排序 → 再按 limit_count（如有）截取"，
-    # 而非"先粗截取后排序"
-    # （否则刚收藏的项目会在语义粗截时被挤掉，时间排序救不回）。
-    # 时间列举（recency/时间窗）：纯时间列举已全库抬成 candidate_n（上方块）；
-    #     带主题的时间列举保持主题候选预算（时间窗过滤后即其全集）。
-    #   分类(want_classify) / 聚合 / 分析（非显式限定）：宽阔召回不限数量，
-    #     由组合分截断 + token 预算收口（分类需全量分组、分析需全范畴）。
-    #   用户问题自带条数（limit_count，如"给我10条"）优先级最高，是唯一数量硬顶。
     if limit_count and limit_count > 0:
         candidate_n = max(candidate_n, limit_count)
         eff_top_n = limit_count
@@ -209,8 +323,6 @@ def retrieve_candidates(
     else:
         eff_top_n = cfg.refine_top_n
 
-    # 补检轮粗召回预算覆盖（P0 循环）：优先于上方一切抬升；评论通道预算
-    # 随之缩小（补检是小池检索，无需拉满 comment_candidate_n=200）。
     if candidate_n_override:
         candidate_n = int(candidate_n_override)
         comment_budget = max(candidate_n * 4, 20)
@@ -219,72 +331,89 @@ def retrieve_candidates(
 
     user_id = request_input.get("user_id", "")
 
-    # Vector search: main + media primary, comments supplementary — same
-    # pipeline step, but with INDEPENDENT top-k budgets (用户指令：评论向量
-    # 不要限制 top-k):
-    #   - 主通道: main + media，按 candidate_n 语义（主要还是看主/媒体向量）
-    #   - 评论通道: 独立预算 comment_candidate_n，不与主通道共享 top-k 池，
-    #     否则主/媒体命中会挤占评论召回（即"限制 top-k"的根因）
-    # 评论命中标记 is_comment_match，RRF 降权 —— 只补位，不干扰主命中。
     vector_results: list[dict] = []
     comment_results: list[dict] = []
+    vector_failed = False
     try:
         comment_weight = cfg.rrf_comment_weight
-        # 查询向量只算一次，两通道复用（主 + 评论同 search_query，
-        # 旧路径各自内部 embed_text → 同一文本调两次 embedding API）。
-        # timeout=15：热路径快速失败（挂死时 15s 降级返回空召回，
-        # 而非默认 30s 拖满才降级）；正常往返远小于此，不触发兜底。
+        from omnibox_agent.services.chunk_retrieval import (
+            aggregate_chunk_hits, vector_fetch_n,
+        )
         from omnibox_agent.services.embedding_service import embed_text
         shared_emb = embed_text(search_query, timeout=15.0)
         if shared_emb:
-            vector_results = vector_search(
+            fetch_n = vector_fetch_n(candidate_n, cfg.retrieval_max_candidates)
+            chunk_hits = vector_search(
                 query=search_query,
                 user_id=user_id,
-                n_results=candidate_n,
+                n_results=fetch_n,
                 time_start=time_start,
                 time_end=time_end,
                 platform=platform,
                 favorite_only=favorite_only,
-                vec_types=["main", "media"],
-                max_pool=False,  # main+media 不去重，各自进 RRF 后分数累加
+                source_kinds=["body", "media"],
                 query_emb=shared_emb,
+                raise_errors=True,
             )
+            vector_results = aggregate_chunk_hits(chunk_hits, keep_top=candidate_n)
             if comment_weight > 0:
-                comment_results = vector_search(
+                comment_hits = vector_search(
                     query=search_query,
                     user_id=user_id,
-                    n_results=comment_budget,
+                    n_results=vector_fetch_n(comment_budget, cfg.retrieval_max_candidates),
                     time_start=time_start,
                     time_end=time_end,
                     platform=platform,
                     favorite_only=favorite_only,
-                    vec_types=["comments"],
-                    max_pool=True,
+                    source_kinds=["comment"],
                     query_emb=shared_emb,
+                    raise_errors=True,
+                )
+                comment_results = aggregate_chunk_hits(
+                    comment_hits, keep_top=comment_budget,
                 )
         else:
-            # embedding 失败已试过一次（15s 快速失败），不再让两通道各自
-            # 内部重试挂死——直接空召回走降级（与旧语义一致：失败返回 []）
+            vector_failed = True
             log.warning("Query embedding failed (timeout=15s), skip both retrieval channels")
-        log.debug("Vector search: %d primary (main+media), %d comment-supplement (independent top-k)",
+        log.debug("Vector search: %d primary (body+media), %d comment-supplement",
                   len(vector_results), len(comment_results))
     except Exception as e:
+        vector_failed = True
         log.warning("Vector search failed: %s", e)
 
-    # ── BM25 补召回通道（实验性，RRF_BM25_ENABLED 默认关）──
-    # 独立于向量召回，对用户全文做词频检索，捞向量池外/弱召回的关键词精确命中；
-    # 只作补召回：由收口层 rerank 门槛把关 + baseline 锚定不抬高组合分截断线。
     bm25_results: list[dict] = []
-    if cfg.rrf_bm25_enabled and account_ids:
+    bm25_forced = vector_failed and bool(account_ids)
+    if (cfg.rrf_bm25_enabled or bm25_forced) and account_ids:
         try:
             from omnibox_agent.services.bm25_search import bm25_search, load_corpus
-            corpus = load_corpus(request_input.get("user_id", ""), account_ids)
+            corpus = load_corpus(
+                request_input.get("user_id", ""),
+                account_ids,
+                platform=platform,
+                time_start=time_start,
+                time_end=time_end,
+            )
             bm25_results = bm25_search(search_query, corpus, top_n=cfg.rrf_bm25_top_n)
-            log.info("bm25 supplement: %d hits (enabled)", len(bm25_results))
+            if bm25_forced:
+                log.warning("vector channel unavailable → degraded to BM25-only, %d hits",
+                            len(bm25_results))
+                try:
+                    from omnibox_agent.agent.events import emit_trace
+
+                    emit_trace("qa.vector_fallback_bm25", phase="qa",
+                               data={"hits": len(bm25_results)})
+                except Exception:
+                    pass
+            else:
+                log.info("bm25 supplement: %d hits (enabled)", len(bm25_results))
         except Exception as e:
             log.warning("bm25 supplement skipped: %r", e)
 
-    # RRF scoring（向量 + 评论 + 可选 BM25 补召回通道一并融合）
+    if time_start is not None or time_end is not None:
+        vector_results = filter_items_by_time(vector_results, time_start, time_end)
+        comment_results = filter_items_by_time(comment_results, time_start, time_end)
+        bm25_results = filter_items_by_time(bm25_results, time_start, time_end)
+
     fused = _rrf_fusion(
         vector_results=vector_results,
         bm25_results=bm25_results,
@@ -296,11 +425,10 @@ def retrieve_candidates(
         comment_weight=cfg.rrf_comment_weight,
         tag_boost_factor=cfg.tag_boost_factor,
         freshness_lambda=cfg.freshness_lambda,
-        has_time_range=time_start is not None,
+        has_time_range=time_start is not None or time_end is not None,
         is_exist_check=qu_result.intent == Intent.EXIST_CHECK,
     )
 
-    # baseline（无 BM25）融合：供收口层锚定截断线——BM25 只补召回、不抬高 cut_line。
     baseline_rrf: dict[str, float] = {}
     if bm25_results:
         _base = _rrf_fusion(
@@ -311,13 +439,11 @@ def retrieve_candidates(
             k=cfg.rrf_k, vector_weight=cfg.rrf_vector_weight,
             bm25_weight=cfg.rrf_bm25_weight, comment_weight=cfg.rrf_comment_weight,
             tag_boost_factor=cfg.tag_boost_factor, freshness_lambda=cfg.freshness_lambda,
-            has_time_range=time_start is not None,
+            has_time_range=time_start is not None or time_end is not None,
             is_exist_check=qu_result.intent == Intent.EXIST_CHECK,
         )
         baseline_rrf = {str(it["content_id"]): float(it.get("rrf_score", 0.0)) for it in _base}
 
-    # §12.2 长期记忆 RRF 软加权：post-fusion reweight——命中偏好平台/标签的
-    # 条目 rrf_score × 1.1（±10% 软加权，不硬过滤；不动 _rrf_fusion 本体）。
     try:
         rrf_boost = ((request_input or {}).get("long_term") or {}).get("rrf_boost") or {}
         pref_platforms = {str(p).lower() for p in (rrf_boost.get("platforms") or []) if p}
@@ -332,13 +458,6 @@ def retrieve_candidates(
     except Exception as e:
         log.debug("LT rrf soft-boost skipped: %s", e)
 
-    # Sort：时间列举（纯时间/带主题）按收藏时间倒序；其余按 RRF 相关度。
-    # 精召回 topk（refine_top_n）在排序后施加，保证时间列举类结果是"最近在前"。
-    #
-    # 带主题的时间列举（如"最近收藏的美食"）：候选池已抬到全量以保证"所有
-    # 美食都在池里"，但语义召回会带入池尾上少量与主题不近的条目。这里先用
-    # 语义相关性地板把尾巴剪掉，确保时间排序只在"美食"这类主题候选内进行，
-    # 而不是把最近收藏的无主题内容卷到最前（用户指令：不能一股脑按时间排序）。
     if time_listing:
         pool = fused
         if has_topic and pool:
@@ -350,23 +469,23 @@ def retrieve_candidates(
     else:
         fused.sort(key=lambda x: x["rrf_score"], reverse=True)
 
-    # ── 候选层收尾：记录池内名次（§5.3 跨轮统一重算 RRF 用），统计首次检索
-    #    total_count（§5.3：跨轮合并后保留该值，禁止累加），返回未收口候选池 ──
     for _idx, _it in enumerate(fused):
         _it.setdefault("_pool_ranks", []).append(_idx)
 
     total_count = len(fused)
     if qu_result.intent == Intent.COUNT:
-        # Pure count queries report the user's library size with filters but
-        # WITHOUT keywords — a plain filtered COUNT, no FULLTEXT/LIKE — so
-        # "how many" stays accurate instead of keyword-gated at 0.
-        total_count = count_with_filters(
+        count_keywords = _meaningful_keywords(qu_result) or None
+        count_result = count_with_filters_checked(
             account_ids=account_ids,
             time_start=time_start,
             time_end=time_end,
             platform=platform,
             favorite_only=favorite_only,
+            keywords=count_keywords,
         )
+        if not count_result.ok:
+            raise RuntimeError(f"count unavailable: {count_result.error}")
+        total_count = count_result.total
 
     return CandidatePool(items=fused, recall_meta={
         "search_query": search_query,
@@ -374,10 +493,14 @@ def retrieve_candidates(
         "time_listing": time_listing,
         "total_count": total_count,
         "limit_count": limit_count,
-        # BM25 补召回护栏所需的来源标记 + 无 BM25 基线 rrf（见 retrieve_pipeline 收口）
         "vec_ids": {str(it.get("content_id")) for it in vector_results},
         "bm25_ids": {str(it.get("content_id")) for it in bm25_results},
         "baseline_rrf": baseline_rrf,
+        "applied_filters": {
+            "platform": platform,
+            "time_start": time_start.isoformat() if time_start else None,
+            "time_end": time_end.isoformat() if time_end else None,
+        },
     })
 
 
@@ -396,9 +519,6 @@ def retrieve_pipeline(
     if cfg is None:
         cfg = get_config().retrieval
 
-    # Defensive: query understanding may be missing (e.g. ParseStep failed
-    # non-critically and never wrote the artifact). Never let a None crash
-    # retrieval -- fall back to an empty understanding built from the query.
     if qu_result is None:
         log.warning("retrieve_pipeline: qu_result is None, using empty understanding")
         qu_result = QueryUnderstandingResult(
@@ -409,49 +529,31 @@ def retrieve_pipeline(
     fused = pool.items
     search_query = pool.recall_meta["search_query"]
     time_listing = pool.recall_meta["time_listing"]
+    filtered_listing = bool(pool.recall_meta.get("filtered_listing"))
     total_count = pool.recall_meta["total_count"]
     limit_count = pool.recall_meta["limit_count"]
     want_classify = getattr(qu_result, "want_classify", False)
 
-    if not time_listing:
-        # ── 精召回（rerank）：RRF 融合 + LT 软加权 + 排序之后 ──
-        # 门控（RAG_TWO_STAGE_RETRIEVAL_DESIGN.md §2）——精排覆盖所有语义检索，
-        # 无论是否显式指定条数；「没指定条数」同样精排。仅排除：
-        #   1. COUNT / EXIST_CHECK（计数/存在检查，结果只取 total_count，精排无意义）
-        #   2. want_classify（分类需全量分组，精排会卷乱分组）
-        # 时间列举（time_listing）由外层 if 排除（走时间排序分支，不进精排）。
-        # 为何不依赖 intent==SEARCH_AND_SUMMARIZE 正向判定：线上 QU 走用户 LLM
-        # （deepseek-v4-flash），实测把所有「推荐 N 条 X」都判成 GENERAL_LIST
-        # （从不输出 search_and_summarize），正向判定会让精排大面积漏触发——排除法。
+    if not time_listing and not filtered_listing:
         intent_is_semantic = (
             qu_result.intent not in (Intent.COUNT, Intent.EXIST_CHECK)
             and not want_classify
         )
-        if cfg.rerank_enabled and cfg.rerank_api_key and intent_is_semantic:
-            # 评论命中不进精排：is_comment_match 附尾不变量（下方截取块）会把
-            # 评论条目强制扔回队尾，精排信号对评论条目被完全废掉，行为自相
-            # 矛盾——评论通道保持 RRF 降权 + 附尾不变量。
+        rerank_usable = bool(
+            cfg.rerank_enabled
+            and cfg.rerank_api_key
+            and len(fused) > 1
+            and search_query.strip()
+            and count_tokens(search_query) <= 300
+        )
+        if rerank_usable and intent_is_semantic:
             cands = [it for it in fused
                      if not it.get("is_comment_match")]
-            # 精排覆盖全部粗排召回的非评论候选（不截到 rerank_max_candidates）：
-            # 分批交给 rerank_service 处理（每批 ≤ rerank_max_candidates 单次请求）。
-            # 空候选短路：fused 全是评论命中（或为空）时 cands 为空，SiliconFlow
-            # documents 要求 ≥1，空列表必然 4xx——不短路会白付一次必败往返。
-            if cands:
+            if len(cands) > 1:
                 try:
                     from omnibox_agent.services.rerank_service import rerank
-                    # rerank 服务内部把 relevance_score 写回 item["rerank_score"]
-                    # （0~1，不覆盖 rrf_score）；随后按组合分
-                    # （rrf_score × rerank_score）定序——单信号各有病灶，
-                    # 相乘互相纠偏（quality_gate.combo_score docstring）。
                     ordered = rerank(search_query, cands, top_n=len(cands))
-                    # 组合分定序（用户决策 2026-09-07）：rerank 返回按
-                    # rerank_score 降序，此处重排为 combo 降序——后续
-                    # fit_budget / finalize 均按 combo 收口，口径一致。
                     ordered.sort(key=combo_score, reverse=True)
-                    # ── BM25 补召回护栏 G1：BM25-only 新候选需 rerank ≥ floor ──
-                    # 只对「BM25 召回、向量未召回」的条目设语义门槛；向量命中条目
-                    # 已有 embedding 语义背书，不设此门槛。
                     _vec_ids = {str(x) for x in (pool.recall_meta.get("vec_ids") or [])}
                     _bm25_ids = {str(x) for x in (pool.recall_meta.get("bm25_ids") or [])}
                     _floor = float(cfg.rrf_bm25_rerank_floor)
@@ -468,29 +570,9 @@ def retrieve_pipeline(
                         if len(ordered) < _pre:
                             log.info("bm25 rerank-floor %.2f dropped %d/%d",
                                      _floor, _pre - len(ordered), _pre)
-                    # content_id 统一 str 化后再建集合：Chroma metadata 为 str、
-                    # _extract_content_id 兜底为 int，混型会让 ordered_ids 集合与
-                    # rest 里的 content_id 无法 match，导致 ordered 里的条目被
-                    # rest 重复追加（同一内容出现两次）。fused 本身已由
-                    # _rrf_fusion 的 dict 保证 content_id 唯一，此处只对齐类型。
                     ordered_ids = {str(it["content_id"]) for it in ordered}
-                    # 组合分相对截断（用户决策 2026-09-07）——DAG sub-task
-                    # 检索直接消费本函数 fused_items，不经过 finalize_retrieval，
-                    # 必须在此处套同一截断（finalize 侧同口径）。
-                    # 相对截断替代绝对阈值（rerank_threshold）+ 固定 top N
-                    # （rerank_keep_top_n）：embedding-3 相似度被压缩在窄带
-                    # （0.36~0.65），绝对阈值 0.02 挡不住泛化 query 的无关尾
-                    # （无关 rerank 也 0.9 假高）；固定条数无法随池规模自适应。
-                    # 保留 combo ≥ max(combo) × rerank_combo_cutoff，5 query
                     cutoff = float(cfg.rerank_combo_cutoff)
                     if cutoff > 0:
-                        # ⚠️ 剔除后直接以 ordered 为准：追加 rest 会把被过滤的
-                        # 低置信追加回来（rest 全是 combo<阈值 的）。
-                        # 但 fused 里的评论命中未参与精排（cands 已过滤），
-                        # 必须保留附尾（评论附尾不变量），否则被整体丢弃。
-                        # ── 护栏 G2：截断线锚定「无 BM25」基线 max ──
-                        # BM25 抬 top 会把 cut_line 顶高、误杀只命中向量的边缘条目；
-                        # 用无 BM25 的 baseline rrf 重算 anchor，BM25 只补召回不抬线。
                         _baseline_rrf = pool.recall_meta.get("baseline_rrf") or {}
                         _anchor = None
                         if _bm25_ids and _baseline_rrf:
@@ -516,22 +598,15 @@ def retrieve_pipeline(
                              len(ordered), limit_count)
                 except Exception as e:
                     log.warning("rerank fallback to RRF order: %s", e)
-                    # 降级可观测（设计 §4.10：禁止静默吞异常）；fused 保持原 rrf 顺序
                     from omnibox_agent.agent.events import emit_trace
                     emit_trace("qa.rerank_fallback", phase="qa",
                                 data={"reason": str(e)[:200]})
 
-    # Statistics derived from the fused set (consistent with what is shown).
-    # total_count 已由候选层统计（COUNT 走 count_with_filters；§5.3 首次检索值）。
     platform_dist: dict[str, int] = {}
     for item in fused:
         pn = item.get("platform_name") or item.get("platform") or "unknown"
         platform_dist[pn] = platform_dist.get(pn, 0) + 1
 
-    # 输送数量不再按 eff_top_n / refine_top_n / finalize_max_items 截断
-    # （2026-09 决策：有界/无界均不限输送数量）：主命中已由上方组合分相对截断
-    # 把关，仅当用户显式条数（limit_count）时按此截断；评论补充通道不截断、
-    # 附加在主命中之后（用户指令：评论向量不要限制 top-k）。
     if limit_count and limit_count > 0:
         top_n = (
             [it for it in fused if not it.get("is_comment_match")][:int(limit_count)]
@@ -543,11 +618,8 @@ def retrieve_pipeline(
     content_details = get_content_by_ids(top_ids, account_ids)
     content_map = {c["id"]: c for c in content_details}
 
-    # Enrich fused items with summary text：为 Chroma document 缺失的条目补
-    # summary 兜底（见 _enrich_fused_items）。
     _enrich_fused_items(top_n, content_map)
 
-    # Ask 追踪：检索完成（§4.2 qa.retrieve）—— 记录命中数
     from omnibox_agent.agent.events import emit_trace
     emit_trace("qa.retrieve", phase="qa",
                 data={
@@ -559,8 +631,6 @@ def retrieve_pipeline(
                 })
 
     return RetrievalOutput(
-        # vector_results 在候选层重构后只存在于 retrieve_candidates 内部；
-        # 该字段无消费方，置空避免 NameError（与收口层返回一致）。
         vector_results=[],
         fulltext_results=[],
         fused_items=top_n,
@@ -570,7 +640,6 @@ def retrieve_pipeline(
     )
 
 
-# ── 最终收口层（三阶段方案 §4：候选层之上的唯一收口点） ─────────────────
 
 
 def _rerank_score_histogram(items: list[dict], label: str) -> None:
@@ -619,8 +688,6 @@ def filter_by_combo_cutoff(
     if not items or cutoff <= 0:
         return items, 0
     _rerank_score_histogram(items, label or "filter")
-    # max_override：BM25 补召回护栏 G2 用「无 BM25 基线」锚定截断线，
-    # 使 BM25 命中只补召回、不抬高 cut_line（缺省时按原逻辑取当前 max）。
     max_combo = max_override if max_override is not None else max(combo_score(it) for it in items)
     if max_combo <= 0:
         return items, 0
@@ -668,8 +735,6 @@ def _merge_order_without_rerank(
         (float(it.get("rrf_score", 0.0) or 0.0) for it in initials),
         default=0.0)
     sentinel = min_score - 1.0
-    # 补检项按（轮次, 轮内名次）保序，哨兵分递减——fit_budget 按分重排后
-    # 全部位于初始候选之后，且轮间/轮内顺序不变
     added.sort(key=lambda x: (x.get("_loop_round", 0),
                               (x.get("_pool_ranks") or [0])[-1]))
     for i, it in enumerate(added):
@@ -690,7 +755,6 @@ def finalize_retrieval(
     fit_budget_field: str | None = None,
     top_k_complete: int | None = None,
     est_keys: Any = None,
-    est_max_chars: int | None = None,
 ) -> RetrievalOutput:
     """最终收口层（§4）：跨轮/跨查询候选 → effective RetrievalOutput。
 
@@ -712,9 +776,10 @@ def finalize_retrieval(
         retrieval_cfg = get_config().retrieval
     if generation_cfg is None:
         generation_cfg = get_config().generation
+    time_start = normalize_time_bound(original_qu.time_range_start)
+    time_end = normalize_time_bound(original_qu.time_range_end)
+    candidates = filter_items_by_time(candidates, time_start, time_end)
 
-    # 1. 跨轮按 content_id 去重（按轮次顺序遍历 → 保留初始轮代表；
-    #    同一 content_id 同时命中主通道与评论通道时保留主通道代表）
     mains: list[dict] = []
     comments: list[dict] = []
     seen: set[str] = set()
@@ -728,7 +793,6 @@ def finalize_retrieval(
         else:
             mains.append(it)
 
-    # 2. 全局重排：排除法门控与现状精排同口径（非时间列举、非计数/存在、非分类）
     time_listing = bool(original_qu.recency or original_qu.time_range_start
                         or original_qu.time_range_end)
     want_classify = bool(getattr(original_qu, "want_classify", False))
@@ -736,25 +800,23 @@ def finalize_retrieval(
         original_qu.intent not in (Intent.COUNT, Intent.EXIST_CHECK)
         and not want_classify
     )
-    rerank_usable = bool(retrieval_cfg.rerank_enabled
-                         and retrieval_cfg.rerank_api_key)
-    if intent_is_semantic and not time_listing and rerank_usable and mains:
-        search_query = (original_qu.embedding_query
-                        or original_qu.resolved_query or "")
+    search_query = (original_qu.embedding_query
+                    or original_qu.resolved_query or "")
+    skip_reason = rerank_skip_reason(
+        mains,
+        search_query,
+        retrieval_cfg,
+        intent=original_qu.intent,
+        time_listing=time_listing,
+        want_classify=want_classify,
+    )
+    if intent_is_semantic and not time_listing and not skip_reason:
         try:
             from omnibox_agent.services.rerank_service import rerank
             ordered = rerank(search_query, mains, top_n=len(mains))
-            # 低置信剔除（用户决策：低置信内容不召回）：精排 relevance_score
-            # 低于阈值的候选直接移除——不再出现在 fused_items/引用角标、不给
-            # LLM。仅对本次真正精排过的 item 生效（rerank 失败回退 RRF 的分支
-            # 无 rerank_score，fail-open 保持现状）。cutoff 0 视为停用。
-            # 组合分定序（用户决策 2026-09-07）：rerank 返回按 rerank_score
-            # 降序，此处重排为 combo 降序——后续 fit_budget 均按 combo 收口。
             ordered.sort(key=combo_score, reverse=True)
             cutoff = float(retrieval_cfg.rerank_combo_cutoff)
             if cutoff > 0:
-                # ⚠️ 剔除后直接以 ordered 为准：追加 rest 会把被过滤的
-                # 低置信追加回来，等于没剔（rest 里全是 combo<阈值 的）。
                 ordered, dropped = filter_by_combo_cutoff(
                     ordered, cutoff, label="finalize")
                 if dropped:
@@ -773,32 +835,30 @@ def finalize_retrieval(
             mains = _merge_order_without_rerank(
                 mains, retrieval_cfg.rrf_k, semantic=True)
     else:
+        if intent_is_semantic and not time_listing and skip_reason:
+            from omnibox_agent.agent.events import emit_trace
+            emit_trace("qa.rerank_skip", phase="qa", data={
+                "reason": skip_reason,
+                "main_candidates": len(mains),
+                "stage": "finalize",
+            })
         mains = _merge_order_without_rerank(
             mains, retrieval_cfg.rrf_k,
             semantic=intent_is_semantic and not time_listing)
 
-    # 2.5 话题检索记忆排序微调（§19，问题③修复）：统一排序之后、截断之前——
-    # 乘 fit_budget 实际读取的权威排序分（组合分 combo_score），精排 /
-    # 统一重算 / 保序三条定序路径一视同仁，不再被定序覆盖。软信号只换
-    # 相近分条目；加权后按同一权威分重排，使微调能影响截断边界。
-    # 只改分不改成员；无 user_id 或无命中时零改动。
     if user_id and mains:
         try:
             from omnibox_agent.services.retrieval_memory import apply_topic_boost
             if apply_topic_boost(mains, user_id,
                                  original_qu.resolved_query or ""):
                 mains.sort(key=combo_score, reverse=True)
-        except Exception:  # noqa: BLE001 —— 微调 best-effort
+        except Exception:
             pass
 
-    # 3. 截断（非评论）：仅用户显式条数（limit_count）生效——20/50 内部数量
-    #    硬顶已移除（2026-09 决策：有界/无界都不限输送数量，主命中质量由上方
-    #    组合分相对截断把关，最终体积由 fit_budget token 收口）。评论附尾不受限。
     if limit_count and limit_count > 0:
         mains = mains[:int(limit_count)]
     final_items = mains + comments
 
-    # 4. 统计：total_count 保留首次检索统计值（§5.3）；平台分布按最终集合重算
     total_count = (initial_total_count
                    if initial_total_count is not None else len(final_items))
     platform_dist: dict[str, int] = {}
@@ -806,20 +866,14 @@ def finalize_retrieval(
         pn = item.get("platform_name") or item.get("platform") or "unknown"
         platform_dist[pn] = platform_dist.get(pn, 0) + 1
 
-    # 5. 一次详情加载（SQL）+ 富化（验收 #13：详情先于预算、全程只调一次）
     top_ids = [item["content_id"] for item in final_items]
     content_details = get_content_by_ids(top_ids, account_ids)
     content_map = {c["id"]: c for c in content_details}
     _enrich_fused_items(final_items, content_map)
 
-    # 6. 唯一一次 fit_budget（从 RetrieveStep 迁入；预算选择与现状语义一致，
-    #    失败保留全量——与现状 fail-open 一致）
     if fit_budget_field is not None:
-        # 组件化（规格 §3.3）：调用方注入预算档（DAG 用 creative_context_token_budget）。
         budget = int(getattr(generation_cfg, fit_budget_field))
     else:
-        # 2026-09 决策：有界/无界 token 统一 12000（不因有界而压缩上下文）；
-        # 分支保留读取各自字段，便于将来再分离调参。
         budget = (
             generation_cfg.unbounded_context_token_budget
             if not original_qu.explicit_limit or want_classify
@@ -832,13 +886,10 @@ def finalize_retrieval(
             _fit_kwargs["top_k_complete"] = int(top_k_complete)
         if est_keys is not None:
             _fit_kwargs["est_keys"] = tuple(est_keys)
-        if est_max_chars is not None:
-            _fit_kwargs["est_max_chars"] = int(est_max_chars)
         final_items = fit_budget(final_items, budget, **_fit_kwargs)
     except Exception as e:
         log.warning("finalize fit_budget failed (keep full): %s", e)
 
-    # Ask 追踪：检索完成（与现状 qa.retrieve 同口径）
     from omnibox_agent.agent.events import emit_trace
     emit_trace("qa.retrieve", phase="qa",
                 data={
@@ -846,6 +897,16 @@ def finalize_retrieval(
                     "hit_count": len(final_items),
                     "top_k": len(final_items),
                     "platforms": platform_dist,
+                    "content_ids": [
+                        str(it.get("content_id")) for it in final_items[:200]
+                        if it.get("content_id") is not None
+                    ],
+                    "chunk_ids": [
+                        str(cid)
+                        for it in final_items[:200]
+                        for cid in (it.get("hit_chunk_ids") or [])
+                    ][:600],
+                    "orphan_hits": _orphan_hits(),
                 })
 
     return RetrievalOutput(
@@ -856,6 +917,21 @@ def finalize_retrieval(
         platform_dist=platform_dist,
         content_map=content_map,
     )
+
+
+def _cid_key(cid: Any) -> Any:
+    """把 content_id 归一成 int（MySQL `content_items.id` / `content_map` 的键类型）。
+
+    两个召回通道给出的类型不一致：向量通道的 content_id 来自 Chroma metadata
+    （`meta["note_id"]`，Chroma 只存 str），BM25 通道直接给 int。若直接用它当
+    融合字典的键，同一条笔记会变成 `"24"` 和 `24` 两行——既重复出卡（实测
+    「上海美食推荐」203 条候选里 36 组重复），又让 str 那份对不上 int 键的
+    content_map（拿不到 original_url / summary）。非数字 id 原样保留。
+    """
+    if isinstance(cid, int):
+        return cid
+    s = str(cid if cid is not None else "").strip()
+    return int(s) if s.lstrip("-").isdigit() else s
 
 
 def _rrf_fusion(
@@ -886,64 +962,47 @@ def _rrf_fusion(
     scores: dict[int, float] = {}
     metadata: dict[int, dict] = {}
 
-    # Vector channel (main/media — the primary signal)
-    # main 和 media 不做 max_pool 去重，各自独立进 RRF：
-    #   - 同一 content_id 的 main 向量 rank=3 → rrf_main = w/(k+4)
-    #   - 同一 content_id 的 media 向量 rank=20 → rrf_media = w/(k+21)
-    #   - 该内容总分 = rrf_main + rrf_media（scores dict 累加）
-    # 这就是"main 和 media 放一起当一个内容计算分数"——两个视角各自匹配，
-    # 都贡献分数。标题和图片都匹配查询的内容天然比只匹配标题的排更前。
+    from omnibox_agent.services.chunk_retrieval import MAX_RRF_HITS
+
     for rank, item in enumerate(vector_results):
-        cid = item["content_id"]
-        # RRF × 向量相似度（用户决策 2026-09-01）：纯 RRF 只编码排名、丢弃
-        # Chroma 相似度，rank 10 附近相邻名次分差仅 ~0.0001（k=60 调和衰减
-        # 扁平），相关/无关几乎同分（实测 印尼踩坑 rrf=0.0104 sim=0.4695 vs
-        # 那远山 rrf=0.0101 sim=0.4003）。乘上 sim 后相关全部前置、无关被压后，
-        # 分界清晰（相关 ≥0.0045 vs 无关 <0.0041）。sim 缺省（BM25 等）不乘。
+        cid = _cid_key(item["content_id"])
         rrf = vector_weight / (k + rank + 1)
         sim = float(item.get("score", 0.0) or 0.0)
         if sim > 0:
             rrf = rrf * sim
-        scores[cid] = scores.get(cid, 0.0) + rrf
-        # 合并 document：第一条（如 main）进 metadata，后续（如 media）的
-        # document 补到 media_text / main_text，供 prompt 渲染。
+        repeat = min(max(1, int(item.get("hit_count") or 1)), MAX_RRF_HITS)
+        scores[cid] = scores.get(cid, 0.0) + rrf * repeat
         if cid not in metadata:
             metadata[cid] = item
-        else:
-            existing = metadata[cid]
-            doc = (item.get("document") or "").strip()
-            vt = item.get("vec_type", "")
-            if doc and vt == "media":
-                existing.setdefault("media_text", doc)
-            elif doc and vt == "main":
-                existing.setdefault("main_text", doc)
 
-    # BM25 channel
     for rank, item in enumerate(bm25_results):
-        cid = item["content_id"]
+        cid = _cid_key(item["content_id"])
         rrf = bm25_weight / (k + rank + 1)
         scores[cid] = scores.get(cid, 0.0) + rrf
         if cid not in metadata:
             metadata[cid] = item
 
-    # Comment supplement channel (never primary, never displacing).
-    # comment_weight <= 0 disables the channel entirely (rollback switch).
     if comment_weight > 0:
         for rank, item in enumerate(comment_results or []):
-            cid = item["content_id"]
+            cid = _cid_key(item["content_id"])
             rrf = comment_weight / (k + rank + 1)
             sim = float(item.get("score", 0.0) or 0.0)
             if sim > 0:
                 rrf = rrf * sim
-            scores[cid] = scores.get(cid, 0.0) + rrf
+            repeat = min(max(1, int(item.get("hit_count") or 1)), MAX_RRF_HITS)
+            scores[cid] = scores.get(cid, 0.0) + rrf * repeat
+            comment_doc = str(item.get("document") or "").strip()
             if cid not in metadata:
                 meta = dict(item)
                 meta["is_comment_match"] = True
                 metadata[cid] = meta
-            # Note already matched via main/media → keep primary metadata and
-            # do NOT flag it as a comment match (primary evidence exists).
+            elif comment_doc:
+                existing = str(metadata[cid].get("comments_text") or "").strip()
+                if comment_doc not in existing:
+                    metadata[cid]["comments_text"] = (
+                        f"{existing}\n\n{comment_doc}" if existing else comment_doc
+                    )
 
-    # Tag soft boost
     if qu_tags:
         for cid in list(scores.keys()):
             meta = metadata.get(cid, {})
@@ -951,7 +1010,6 @@ def _rrf_fusion(
             if _any_tag_match(qu_tags, item_tags):
                 scores[cid] *= (1.0 + tag_boost_factor)
 
-    # Conditional freshness decay (only when no explicit time range and not exist_check)
     now = datetime.now(CST)
     if not has_time_range and not is_exist_check:
         for cid in list(scores.keys()):
@@ -968,7 +1026,6 @@ def _rrf_fusion(
                 except (ValueError, TypeError):
                     pass
 
-    # Build result list
     result = []
     for cid, rrf_score in scores.items():
         meta = dict(metadata.get(cid, {}))
@@ -976,7 +1033,30 @@ def _rrf_fusion(
         meta["rrf_score"] = rrf_score
         result.append(meta)
 
-    return result
+    return _dedupe_dup_of(result)
+
+
+def _dedupe_dup_of(items: list[dict]) -> list[dict]:
+    """跨平台同内容合并成一张卡（§3.1「跨平台同内容」行的检索侧）。
+
+    索引时 doc_hash 相同的笔记会在 metadata 里写 `dup_of=<已有笔记的 id>`；
+    B 站与小红书收到同一条内容时，两行都该入索引（各自的平台元数据/回链
+    不同），但检索结果只该出一条。按「dup_of or 自身 content_id」分组，
+    保留 RRF 分最高的那条，首次出现的位置不变（不打乱融合顺序）。
+    """
+    order: list[str] = []
+    best: dict[str, dict] = {}
+    for it in items:
+        key = str(it.get("dup_of") or it.get("content_id") or "")
+        if not key:
+            continue
+        cur = best.get(key)
+        if cur is None:
+            order.append(key)
+            best[key] = it
+        elif float(it.get("rrf_score") or 0.0) > float(cur.get("rrf_score") or 0.0):
+            best[key] = it
+    return [best[k] for k in order]
 
 
 

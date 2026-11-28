@@ -52,6 +52,10 @@ from omnibox_agent.services.creative_synthesize import (
     synthesize,
 )
 from omnibox_agent.services.clarify import ClarifySignal
+from omnibox_agent.services.response_runtime import (
+    apply_evidence_policy,
+    ensure_request_budget,
+)
 
 log = logging.getLogger(__name__)
 
@@ -346,6 +350,7 @@ async def _maybe_clarify(
             replan_rounds_so_far=ctx.metrics.get(
                 "creative_rounds_base", 0) or ctx.metrics.get("creative_rounds", 0),
         )
+        context["response_mode"] = ensure_request_budget(ctx).mode.value
         # §5.5：技能命中快照并入澄清 context，供 resume 时恢复注入
         skills = ctx.artifacts.get("skills")
         if skills is not None and getattr(skills, "to_snapshot", None):
@@ -451,6 +456,10 @@ async def plan_node(state: CreativeGraphState) -> CreativeGraphState:
         return state
 
     max_rounds = compute_max_rounds(plan_output)
+    budget = ensure_request_budget(ctx)
+    evidence_objectives = apply_evidence_policy(plan_output.tasks, budget)
+    budget.evidence_target_count = len(evidence_objectives)
+    ctx.artifacts["creative_evidence_objectives"] = evidence_objectives
     log.info("Creative: plan has %d tasks, max_rounds=%d",
              len(plan_output), max_rounds)
 
@@ -458,12 +467,16 @@ async def plan_node(state: CreativeGraphState) -> CreativeGraphState:
         from omnibox_agent.agent.events import current_request_id
         await emit_event("plan", phase="creative", request_id=current_request_id(),
                          ok=True, task_count=len(plan_output),
-                         max_rounds=max_rounds, route="dag")
+                         max_rounds=max_rounds, route="dag",
+                         response_mode=budget.mode.value,
+                         evidence_target_count=len(evidence_objectives))
     except Exception:  # noqa: BLE001
         pass
     await emit_event("node_done", phase="creative", node="plan", ok=True,
                      task_count=len(plan_output),
                      max_rounds=max_rounds,
+                     response_mode=budget.mode.value,
+                     evidence_target_count=len(evidence_objectives),
                      task_types=[t.type for t in plan_output])
     state["plan_output"] = plan_output
     state["max_rounds"] = max_rounds
@@ -480,7 +493,8 @@ async def solve_node(state: CreativeGraphState) -> CreativeGraphState:
 
     await _progress(state, "solving", f"正在生成第 {round_num + 1} 部分内容...")
 
-    # 无时间上限 —— pipeline 不受 time budget 约束
+    # Research deadline / Writer reserve 由 ctx.artifacts["response_budget"]
+    # 统一约束；已完成结果不会因预算耗尽被丢弃。
     replan_overrides = None
     reflect_result = state["reflect_result"]
     if reflect_result and reflect_result.replan_actions:
@@ -740,6 +754,8 @@ async def synthesize_node(state: CreativeGraphState) -> CreativeGraphState:
     ctx.metrics["creative_confidence"] = response["confidence"]
     ctx.metrics["creative_partial"] = response["partial"]
     ctx.metrics["creative_missing"] = response["missing"]
+    ctx.metrics["creative_evidence_count"] = len(response.get("evidence") or [])
+    ctx.metrics["creative_gaps"] = len(response.get("gaps") or [])
     ctx.metrics["creative_llm_calls"] = ctx.llm_call_count
     ctx.metrics["creative_elapsed"] = round(ctx.elapsed(), 2)
 
@@ -753,7 +769,9 @@ async def synthesize_node(state: CreativeGraphState) -> CreativeGraphState:
                      confidence=response["confidence"],
                      partial=response["partial"],
                      missing_count=len(response.get("missing", [])),
-                     source_count=len(response.get("sources", [])))
+                     source_count=len(response.get("sources", [])),
+                     evidence_count=len(response.get("evidence") or []),
+                     gap_count=len(response.get("gaps") or []))
 
     state["response"] = response
     return state
@@ -941,6 +959,7 @@ async def run_creative_graph(
             "plan_output": inc_plan,
             "results": inc_results,
             "max_rounds": max_rounds,
+            "revision_scope": incremental.get("revision_scope", ""),
             "reflect_result": incremental.get("reflect_result"),
             "incremental": True,
             "skip_to": incremental.get("skip_to") or "synthesize",

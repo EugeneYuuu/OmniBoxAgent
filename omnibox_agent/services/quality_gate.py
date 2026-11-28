@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from omnibox_agent.chunking.tokenizer import count_tokens
 from omnibox_agent.models.query import Intent
 
 
@@ -48,7 +49,6 @@ def is_pure_enumeration(perception: Any, query: str) -> bool:
     return True
 
 
-# ── 组合分（用户决策 2026-09-07：RRF×sim × rerank 相乘定序）──────────────
 
 def combo_score(item: dict) -> float:
     """组合分 = rrf_score × rerank_score，收口层唯一权威排序分。
@@ -73,63 +73,53 @@ def combo_score(item: dict) -> float:
     return float(item.get("rrf_score", item.get("score", 0.0)) or 0.0)
 
 
-# ── Token budget fitting (§6) ────────────────────────────────────────────
 
 def fit_budget(
     docs: list[dict],
     budget: int,
     top_k_complete: int = 1,
-    est_keys: tuple[str, ...] = ("summary", "title"),
-    est_max_chars: int = 0,
+    est_keys: tuple[str, ...] = ("document", "summary", "title"),
 ) -> list[dict]:
     """Fit docs into a token budget, sorted by relevance score.
 
     v4.1 §6: Top-1 always complete. Others truncated at tail if needed.
     Uses a simple char-based approximation (1 Chinese char ≈ 1.5 tokens).
 
-    est_keys / est_max_chars：字符估算的文本来源（v4.2+）。默认沿用
-    summary→title（QA 零回归）；DAG solve 侧传真实注入字段
-    document→media_text→main_text→summary→content→title，且每条按实际
-    注入上限截断（_build_section_prompt 的 body[:1800]）——否则预算按
-    空 summary/短标题估算会"看似装得下"全部粗召回候选，254 条全部进入
-    relevant → SubResult.sources 数百条、solve 上下文严重超发（298 案例
-    根因，synthesize 引用角标全是不相关尾部候选）。
+    est_keys：字符估算的文本来源。默认 `document→summary→title`
+    ——`document` 是 chunk 索引的 parent 展开正文，也是 prompt 里唯一注入的
+    正文字段（`context_builder` 不再二次截断），因此按它估算才准。旧默认
+    `summary→title` 在正文为空、摘要为空时会把估算压到接近 0，"看似装得下"
+    全部候选，导致 solve 上下文严重超发（298 案例根因）。
     """
     if not docs:
         return []
 
-    # Sort by combo score descending（组合分，用户决策 2026-09-07）：
-    # combo = rrf_score × rerank_score。单信号各自有无法线性修复的病灶——
-    # rerank 泛化 query 假高（宜昌 0.8995）、RRF×sim 边界压缩（相关 0.444
-    # vs 无关 0.406 只差 7%），相乘互相纠偏，是本管线唯一权威排序分。
-    # rerank_score 缺省（评论命中 / 降级回退 / 非 rerank 路径）→ combo_score
-    # 内部回退 rrf_score（RRF fusion ordering: main/media primary before
-    # comment supplement）再回退 raw per-vector similarity score —— a
-    # comment-matched note's raw similarity is often higher than a primary
-    # note's, and sorting by it would let comment supplements crowd out
-    # primary matches inside the token budget.
     sorted_docs = sorted(docs, key=combo_score, reverse=True)
 
     result = []
     used = 0
     for i, doc in enumerate(sorted_docs):
-        raw = next((str(doc.get(k) or "") for k in est_keys if doc.get(k)), "")
-        if est_max_chars > 0 and len(raw) > est_max_chars:
-            raw = raw[:est_max_chars]
-        char_count = len(raw)
-        # Rough token estimate: 1 Chinese char ≈ 1.5 tokens, 1 English word ≈ 1 token
-        token_est = int(char_count * 1.2)
+        key, raw = next(
+            ((k, str(doc.get(k) or "")) for k in est_keys if doc.get(k)),
+            ("", ""),
+        )
+        token_est = count_tokens(raw)
 
         if i < top_k_complete:
-            # 前 top_k_complete 条无条件完整（默认 1 = 原行为，simple QA 零回归）
             result.append(doc)
             used += token_est
         elif used + token_est > budget:
-            # Truncate this doc
-            remaining_chars = int((budget - used) / 1.2)
-            if remaining_chars > 50:  # Only include if meaningful amount left
+            remaining_tokens = max(0, budget - used)
+            ratio = len(raw) / max(1, token_est)
+            remaining_chars = int(remaining_tokens * ratio)
+            if remaining_chars > 50:
                 truncated = dict(doc)
-                truncated["summary"] = raw[:remaining_chars] + "..."
+                cut = raw[:remaining_chars].rstrip()
+                if cut:
+                    if key == "document":
+                        truncated["document"] = cut + "…"
+                    elif key:
+                        truncated[key] = cut + "…"
                 result.append(truncated)
             break
         else:

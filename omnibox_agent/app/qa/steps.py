@@ -219,6 +219,59 @@ class RetrieveStep(PipelineStep):
         account_ids = guard.get("account_ids", [])
         loop_cfg = self._config.retrieval_loop
 
+        from omnibox_agent.models.query import Intent
+        if perception.intent == Intent.COUNT:
+            from omnibox_agent.services.ask_orchestrator import _meaningful_keywords
+            from omnibox_agent.services.retrieval_store import count_with_filters_checked
+
+            count_result = await run_blocking(
+                count_with_filters_checked,
+                account_ids=account_ids,
+                time_start=perception.time_range_start,
+                time_end=perception.time_range_end,
+                platform=perception.platform,
+                favorite_only=bool(ctx.input.get("favorite_only", True)),
+                keywords=_meaningful_keywords(perception) or None,
+            )
+            if not count_result.ok:
+                raise PipelineAborted("Count unavailable", code="count")
+
+            loop_state = new_loop_state(
+                perception,
+                [],
+                max_additional_searches=loop_cfg.max_additional_searches,
+                initial_total_count=count_result.total,
+            )
+            loop_state.stopped_by = "count_fast_path"
+            effective = RetrievalOutput(
+                total_count=count_result.total,
+                platform_dist=count_result.platform_dist,
+            )
+            ctx.artifacts["retrieval"] = effective
+            ctx.artifacts["retrieval_loop"] = loop_state
+            ctx.flags["count_fast_path"] = True
+            ctx.metrics["retrieval_filters"] = {
+                "platform": perception.platform,
+                "time_start": (perception.time_range_start.isoformat()
+                               if perception.time_range_start else None),
+                "time_end": (perception.time_range_end.isoformat()
+                             if perception.time_range_end else None),
+                "filtered_total": count_result.total,
+                "fast_path": "count",
+            }
+            from omnibox_agent.agent.events import emit_trace
+            emit_trace("qa.count_fast_path", phase="qa", data={
+                "total": count_result.total,
+                "platforms": count_result.platform_dist,
+            })
+            emit_trace("qa.retrieve", phase="qa", data={
+                "hit_count": 0,
+                "top_k": 0,
+                "platforms": count_result.platform_dist,
+                "fast_path": True,
+            })
+            return
+
         # 候选层：单查询粗召回 + 评论补充 + RRF + 排序（无详情/精排/预算）。
         # 多路召回不是前置工序：欠召回由质量门 → 循环补检承接（§6/§7），
         # 并行多池由 DAG variant（§15.1）与 P2 批次工具按需发起。
@@ -245,7 +298,12 @@ class RetrieveStep(PipelineStep):
         loop_state = new_loop_state(
             perception,
             items,
-            max_additional_searches=loop_cfg.max_additional_searches,
+            max_additional_searches=(
+                ctx.artifacts["response_budget"].clamp_additional_searches(
+                    loop_cfg.max_additional_searches)
+                if ctx.artifacts.get("response_budget") is not None
+                else loop_cfg.max_additional_searches
+            ),
             initial_total_count=int(recall_meta.get("total_count", 0) or 0),
         )
         # P2 §17.1：请求级工具预算挂载 ctx.artifacts（与 DAG 补检共享口径）
@@ -256,6 +314,9 @@ class RetrieveStep(PipelineStep):
             items, perception, loop_cfg,
             degraded=bool(ctx.flags.get("retrieval_degraded")),
         )
+        if recall_meta.get("filtered_listing"):
+            gate_hit = False
+            loop_state.stopped_by = "filtered_listing"
         if gate_hit:
             try:
                 await run_retrieval_loop(
@@ -295,6 +356,11 @@ class RetrieveStep(PipelineStep):
 
         ctx.artifacts["retrieval"] = effective
         ctx.artifacts["retrieval_loop"] = loop_state
+        ctx.metrics["retrieval_filters"] = {
+            **(recall_meta.get("applied_filters") or {}),
+            "filtered_total": effective.total_count,
+            "fast_path": "filtered_listing" if recall_meta.get("filtered_listing") else "",
+        }
         # P2 §19：话题检索记忆（收口成功后记录，best-effort；只作提示/微调，
         # 永不进入 fused_items/references）
         try:

@@ -36,10 +36,15 @@ from omnibox_agent.agent.events import emit as emit_event
 from omnibox_agent.agent.orchestration.intent_recognizer import (
     append_suggestions_instruction,
 )
-from omnibox_agent.models.ask import RefItem
 from omnibox_agent.core.config import get_config
+from omnibox_agent.core.llm_failure import classify_llm_failure
 from omnibox_agent.agent.events import emit_trace
-from omnibox_agent.core.trace_recorder import get_llm_calls
+from omnibox_agent.core.trace_recorder import get_llm_calls, trace_set_answer
+from omnibox_agent.services.answer_guard import (
+    AnswerGuardResult,
+    build_final_references,
+    guard_answer,
+)
 
 log = logging.getLogger(__name__)
 
@@ -52,7 +57,6 @@ def _done_llm_calls(ctx: Any) -> int:
     n = get_llm_calls()
     return n if n else (getattr(ctx, "llm_call_count", 0) or 0)
 
-# ---- NDJSON event formatting ----
 
 def ndjson(event: str, data: dict) -> str:
     """Format a single NDJSON event line."""
@@ -60,7 +64,6 @@ def ndjson(event: str, data: dict) -> str:
 
 
 _SUGGESTIONS_RE = re.compile(r"<!--\s*SUGGESTIONS\s*:(.*?)-->", re.DOTALL)
-# 模型偶尔漏写结束 `-->`，退化匹配到行尾
 _SUGGESTIONS_TAIL_RE = re.compile(r"<!--\s*SUGGESTIONS\s*:(.*)$", re.DOTALL)
 
 
@@ -83,11 +86,9 @@ def _split_suggestions(full_text: str) -> tuple[str, list]:
         if isinstance(arr, list):
             suggestions = [str(x).strip() for x in arr if str(x).strip()][:3]
     except Exception:
-        # 退化：抓引号包裹的片段
         suggestions = re.findall(r'"([^"]*)"', raw)[:3]
     return clean, suggestions
 
-# ---- Reasoning 帧 tap（三期 4.2：reasoning 收编进事件总线） ----
 
 async def _drain_reasoning(rs: "ReasoningStream", force: bool = False) -> list[dict]:
     """drain + 总线观测 tap。
@@ -107,27 +108,74 @@ async def _drain_reasoning(rs: "ReasoningStream", force: bool = False) -> list[d
     return frames
 
 
-# ---- Reference extraction helper ----
 
-def _build_ref_items(retrieval: RetrievalOutput) -> list[dict]:
-    """Extract reference items from retrieval output for the references event."""
-    cfg = get_config()
-    refs = []
-    for item in retrieval.fused_items[:cfg.retrieval.reference_display_limit]:
-        cid = item.get("content_id")
-        detail = retrieval.content_map.get(cid, {})
-        refs.append({
-            "id": cid,
-            "title": detail.get("title") or item.get("title"),
-            "cover": detail.get("cover") or item.get("cover"),
-            "platformName": detail.get("platform_name") or item.get("platform_name"),
-            "authorName": detail.get("author_name") or item.get("author_name"),
-            "originalUrl": detail.get("original_url") or item.get("original_url"),
-        })
-    return refs
+def _retrieval_from_details(items: list[dict]) -> RetrievalOutput:
+    fused_items: list[dict] = []
+    content_map: dict[int, dict] = {}
+    for item in items or []:
+        cid = item.get("id") if item.get("id") is not None else item.get("content_id")
+        try:
+            cid_int = int(cid)
+        except (TypeError, ValueError):
+            continue
+        normalized = dict(item)
+        normalized["content_id"] = cid_int
+        fused_items.append(normalized)
+        content_map[cid_int] = normalized
+    return RetrievalOutput(
+        fused_items=fused_items,
+        content_map=content_map,
+        total_count=len(fused_items),
+    )
 
 
-# ---- Reasoning stream (二期 3.6：思考增量合帧/节流/截断) ----
+def _guard_final_answer(
+    text: str,
+    retrieval: RetrievalOutput | None,
+    *,
+    allowed_ids: list[int] | None = None,
+    required_platform: str | None = None,
+) -> tuple[str, list, AnswerGuardResult]:
+    clean_text, suggestions = _split_suggestions(text)
+    try:
+        cfg = get_config()
+        guard = guard_answer(
+            clean_text,
+            retrieval,
+            allowed_ids=allowed_ids,
+            display_limit=cfg.retrieval.reference_display_limit,
+            required_platform=required_platform,
+            enabled=cfg.answer_guard.enabled,
+        )
+    except Exception as e:
+        guard = AnswerGuardResult(
+            text=clean_text,
+            status="error",
+            reason=str(e)[:200],
+        )
+        try:
+            emit_trace(
+                "answer_guard.error",
+                phase="qa",
+                level="warn",
+                message="答案引用守卫失败，正文已原样放行",
+                data={"error": str(e)[:200]},
+            )
+        except Exception:
+            pass
+    return guard.text, suggestions, guard
+
+
+def _add_guard_metadata(metadata: dict, guard: AnswerGuardResult) -> None:
+    metadata["citation_guard"] = guard.status
+    if guard.reason:
+        metadata["citation_guard_reason"] = guard.reason
+    if guard.fabricated_ids:
+        metadata["citation_fabricated_ids"] = guard.fabricated_ids[:20]
+    if guard.platform_conflict_ids:
+        metadata["citation_platform_conflict_ids"] = guard.platform_conflict_ids[:20]
+
+
 
 class ReasoningStream:
     """模型思考流合帧器。
@@ -148,9 +196,6 @@ class ReasoningStream:
         self._seq = 0
         self._last_flush = time.monotonic()
         self.total_chars = 0
-        # 全文累积（drain 弹出 _pending 后帧即丢弃，这里保留整段思考文本，
-        # 供 done 后写入 ctx.artifacts["answer_reasoning"] 上树回放；与
-        # _chars 同受 max_chars 截断上限约束，内存有界）
         self._acc: dict[str, list[str]] = {}
         self._phase_order: list[str] = []
 
@@ -163,7 +208,7 @@ class ReasoningStream:
             return
         c = self._chars.get(phase, 0) + len(delta)
         if c > self.cfg.max_chars:
-            self._truncated.add(phase)   # 超上限：丢弃后续增量，force 时补标记帧
+            self._truncated.add(phase)
             return
         self._chars[phase] = c
         self.total_chars += len(delta)
@@ -223,7 +268,6 @@ class ReasoningStream:
         return _cb
 
 
-# ---- Streaming QA pipeline ----
 
 async def stream_qa_pipeline(
     ctx: AgentContext,
@@ -246,18 +290,13 @@ async def stream_qa_pipeline(
     from omnibox_agent.app.qa.graph import run_qa_graph
     from omnibox_agent.services.clarify import ClarifySignal, ClarifySessionCounter
 
-    # 工具/审计事件 phase（问题⑤）：QA 管线内工具事件标 qa
     from omnibox_agent.agent.tool_hooks import set_pipeline_phase
     set_pipeline_phase("qa")
 
     t_start = time.monotonic()
     q: asyncio.Queue = asyncio.Queue()
 
-    # Agent 内部计数权威：以 clarify_session_id 为 key，Stream 内累计。
-    # 请求里传过来的 clarify_count 在此被忽略/覆盖，避免后端跨会话错算。
     clarify_session_id = request_input.get("clarify_session_id")
-    # v2（D2）：无 resume_context 的请求视为新提问，重置该链路计数——
-    # 即使后端复用同一 clarify_session_id，也不让上一个提问的澄清跨问题累计。
     if not request_input.get("resume_context"):
         ClarifySessionCounter.reset(clarify_session_id)
     internal_clarify_count = ClarifySessionCounter.get(clarify_session_id)
@@ -269,26 +308,19 @@ async def stream_qa_pipeline(
     async def _token_cb(tok):
         await q.put(("token", {"delta": tok}))
 
-    async def _references_cb(retrieval):
-        refs = _build_ref_items(retrieval) if retrieval else []
-        if refs:
-            await q.put(("references", {"items": refs}))
+    retrieval_for_refs: RetrievalOutput | None = None
 
-    # 三阶段方案 §6：检索循环逐轮进度经 ctx.input["progress_cb"] 透出
-    # （RetrieveStep 内读取；缺失时循环静默，不影响主流程）
+    async def _references_cb(retrieval):
+        nonlocal retrieval_for_refs
+        retrieval_for_refs = retrieval
+
     ctx.input["progress_cb"] = _progress_cb
 
     async def _clarify_cb(decision):
         raise ClarifySignal(decision, "qa", decision.context)
 
-    # 二期 3.6：QA 思考流（act_node 已统一 no_thinking=True → 恒零帧；
-    # 通道保留，供未来恢复思考时无需再改管线结构）
     rs_qa = ReasoningStream(get_config().reasoning)
 
-    # 双层消息 §5c：工具生命周期桥接为 tool 帧（reflective 补检等可视化）。
-    # 事件由 ToolGovernance hook（agent/tool_hooks）经总线发布；bus 为请求级
-    # 实例（api 层挂载），流结束随请求销毁，无泄漏。前端未知帧类型忽略
-    # （NDJSON 逐行解析），安全渐进增强。
     from omnibox_agent.agent.events import get_event_bus
     _bus = get_event_bus()
     if _bus is not None:
@@ -339,10 +371,6 @@ async def stream_qa_pipeline(
     if exc is not None:
         if isinstance(exc, ClarifySignal):
             decision = exc.decision
-            # 三期 4.2：澄清计数/审计订阅者化——clarify_asked 事件由
-            # ClarifyAuditSubscriber 消费（v2 R3 占位快照优先、旧路径兜底
-            # incr 不重复计数；_clarify_total 等帧上下文字段 + qa.clarify
-            # 审计 trace 均在订阅者内回写，publish 返回即生效）。
             event_data = decision.to_event_data()
             ctx_dict = event_data.setdefault("context", {})
             await emit_event(
@@ -355,9 +383,7 @@ async def stream_qa_pipeline(
         yield ndjson("error", {"reason": "服务暂不可用，请稍后重试", "code": "error"})
         return
 
-    # ---- 图正常结束，组装 done/error/fallback ----
 
-    # 1. critical 中止（如 guard 无账号）→ error
     err = ctx.artifacts.get("error")
     if err:
         yield ndjson("error", {
@@ -366,17 +392,14 @@ async def stream_qa_pipeline(
         })
         return
 
-    # 2. LLM 流式异常且无任何输出 → error
     if ctx.flags.get("llm_stream_error") and not full_text:
-        yield ndjson("error", {
-            "reason": "模型服务暂不可用，请稍后重试",
-            "code": "llm_error",
-        })
+        yield ndjson("error", _llm_error_frame(
+            info=ctx.flags.get("llm_stream_error_info")))
         return
 
-    # 3. LLM 返回空流 → fallback
+    retrieval_r = retrieval_for_refs or ctx.artifacts.get("retrieval", RetrievalOutput())
+
     if not full_text:
-        retrieval_r = ctx.artifacts.get("retrieval", RetrievalOutput())
         from omnibox_agent.app.qa.steps import _fallback_answer
         full_text = _fallback_answer(
             qu_result=ctx.artifacts.get("perception"),
@@ -387,52 +410,55 @@ async def stream_qa_pipeline(
 
     for frame in await _drain_reasoning(rs_qa, force=True):
         yield ndjson("reasoning", frame)
-    # 双层消息 §5b：思考全文写入 artifacts——ask.py 流循环桥接到
-    # memory_state，persist_event 上树（entry.meta.reasoning，回放折叠数据源）
     ctx.artifacts["answer_reasoning"] = rs_qa.text()
+    perception = ctx.artifacts.get("perception")
+    full_text, suggestions, guard = _guard_final_answer(
+        full_text,
+        retrieval_r,
+        required_platform=getattr(perception, "platform", None),
+    )
+    final_refs = build_final_references(guard, retrieval_r)
+    if final_refs:
+        yield ndjson("references", {"items": final_refs})
+
     elapsed = round(time.monotonic() - t_start, 2)
     metadata = {
         "confidence": "normal",
         "llm_calls": _done_llm_calls(ctx),
         "elapsed_s": elapsed,
+        "response_mode": request_input.get("response_mode", "standard"),
     }
+    _runtime = ctx.artifacts.get("response_budget")
+    if _runtime is not None and hasattr(_runtime, "snapshot"):
+        metadata["response_budget"] = _runtime.snapshot()
+    if ctx.metrics.get("retrieval_filters"):
+        metadata["retrieval_filters"] = ctx.metrics["retrieval_filters"]
+    _add_guard_metadata(metadata, guard)
     if rs_qa.total_chars:
         metadata["reasoning_chars"] = rs_qa.total_chars
-    # 双层消息 §5c：done 帧 IR 投影字段——引用条目 id（前端引用角标）
-    from omnibox_agent.services.memory_manager import _extract_content_ids
-    _cids = _extract_content_ids(full_text)
+    _cids = guard.valid_cited_ids
     if _cids:
-        metadata["contentIds"] = _cids
+        metadata["contentIds"] = [str(cid) for cid in _cids]
 
-    # 三阶段方案 §9：检索循环指标 + 降级标记（RetrieveStep 写入）
     from omnibox_agent.services.retrieval_loop import loop_metadata
     metadata.update(loop_metadata(
         ctx.artifacts.get("retrieval_loop"),
         degraded=bool(ctx.flags.get("retrieval_degraded"))))
 
-    # 三期 4.2：finalize 横切字段订阅者化——gate 降级标记（confidence=low）
-    # 与技能可观测字段（§5.6）由 FinalizeMetaSubscriber 经 node_done 事件
-    # 追加（publish 按 metadata 引用回写，返回即生效）。
     await emit_event("node_done", phase="qa", node="finalize",
                      ctx=ctx, metadata=metadata)
 
-    # 追问模板：单次调用顺带产出，随 done 下发（clean_text 已剥离标记）
-    clean_text, suggestions = _split_suggestions(full_text)
+    trace_set_answer(full_text)
     yield ndjson("done", {
         "sessionId": request_input.get("session_id"),
-        "text": clean_text,
+        "text": full_text,
         "metadata": metadata,
         "suggestions": suggestions,
     })
 
 
 
-# ---- Streaming conversation-memory pipeline (R7/R8) ----
 
-# R8 条件检索判断：
-#   - 纯回顾类提问（总结/概括/复述/重复/说了什么/什么意思…）→ 不检索，纯会话作答
-#   - 引用细节类提问（在哪/地址/多少钱/明细/具体…）→ 检索会话中引用的 content://N 条目
-# 判断依据 = 提问 + 会话记忆（会话里有没有可检索的引用锚点）。
 _PURE_RECAP_RE = re.compile(
     r"总结|概括|摘要|复述|重复|再说一遍|重新说|说了什么|说的什么|什么意思|是什么意思|"
     r"回顾|继续|然后呢|还有吗|就这些"
@@ -462,8 +488,8 @@ def _extract_content_ids_from_messages(messages: list[dict],
                 seen.add(c)
                 ids.append(c)
         if ids:
-            break  # 只取最近一条含引用的 assistant 回答
-        if len(seen) >= max_ids * 3:  # 防御：单条引用过多时不无限收集
+            break
+        if len(seen) >= max_ids * 3:
             break
     return ids[:max_ids]
 
@@ -603,10 +629,12 @@ async def _conditional_retrieve_for_conversation(
     try:
         from omnibox_agent.services.retrieval_store import get_content_by_ids
         from omnibox_agent.services.vector_search import vector_search, full_candidate_budget
+        from omnibox_agent.services.chunk_retrieval import (
+            aggregate_chunk_hits, vector_fetch_n,
+        )
         from omnibox_agent.agent.loop import run_blocking
 
         user_id = request_input.get("user_id", "")
-        # 统一鉴权：account_ids 由路由层解析并注入 ctx.input（ask.py），此处直读。
         account_ids = request_input.get("account_ids", []) or []
         if not account_ids:
             emit_trace("qa.conv_retrieve", phase="qa", level="warn",
@@ -621,22 +649,11 @@ async def _conditional_retrieve_for_conversation(
                         data={"anchor_ids": ref_ids[:20]})
             items = await run_blocking(get_content_by_ids, ref_ids, account_ids)
         if not items:
-            # 无锚点 → 向量检索多路召回：
-            #   1) R9.1 LLM 消解词（精准，如「AI/职场 相关收藏推荐」）
-            #   2) 最近对话摘要词（兜底：LLM 消解失败/保留编号时，摘要里的
-            #      主题词仍能召回）
-            # 并集去重，按序合并（LLM 词优先）。
             resolved = (request_input.get("_conv_resolved_query") or "").strip() \
                 or _resolve_query_with_memory(query, recent)
             candidate_ids: list[int] = []
-            # 放开 n_results=5（用户指令：默认不限制 top-k）——按用户库全量
-            # 召回预算取所有命中；candidate_ids[:10] 仍保留（展示层限制：
-            # references 胶囊只需前 10 条详情）。
-            n_results = full_candidate_budget(user_id)
-            # 兜底路改为逐条主题提取（每条消息独立成词，语义干净，替代旧的
-            # 整段摘要混合块）。"第X点"过滤只在规则消解无进展（resolved 就是
-            # 原始 query，即新会话无上下文）时生效——带主题前缀的规则消解词
-            # 和逐条主题词即使含编号也要保留（修复：兜底路被误杀 100% 失效）。
+            note_budget = full_candidate_budget(user_id)
+            n_results = vector_fetch_n(note_budget, get_config().retrieval.retrieval_max_candidates)
             drop_index_refs = (resolved == query)
             candidates = [resolved] + _conversation_topic_queries(recent, max_queries=3)
             for rq in _dedup_queries(candidates, drop_index_refs=drop_index_refs):
@@ -645,7 +662,12 @@ async def _conditional_retrieve_for_conversation(
                 emit_trace("qa.conv_retrieve", phase="qa",
                             message=f"向量检索: {rq[:60]}",
                             data={"query": rq[:100]})
-                hits = await run_blocking(vector_search, rq, user_id, n_results=n_results)
+                raw_hits = await run_blocking(
+                    vector_search, rq, user_id, n_results=n_results,
+                )
+                hits = await run_blocking(
+                    aggregate_chunk_hits, raw_hits, keep_top=note_budget,
+                )
                 hits_ids = [h.get("content_id") for h in hits if h.get("content_id") is not None]
                 emit_trace("qa.conv_retrieve", phase="qa",
                             message=f"召回 {len(hits)} 条({len(hits_ids)} 去重候选)",
@@ -715,7 +737,6 @@ async def stream_conversation_pipeline(
     t_start = time.monotonic()
     query = request_input.get("query", "")
 
-    # 会话历史来源（服务端权威优先）：session_context.recent → 注入 history 兜底
     session_context = request_input.get("session_context") or {}
     recent = list(session_context.get("recent") or [])
     if not recent:
@@ -725,13 +746,10 @@ async def stream_conversation_pipeline(
             and (m.get("content") or "").strip()
         ]
 
-    # 去掉 recent 末尾的当前 query（append_user 已把本轮 query 挂进树，避免重复喂给 LLM）
     if recent and recent[-1].get("role") == "user" \
             and (recent[-1].get("content") or "").strip() == query.strip():
         recent = recent[:-1]
 
-    # 兜底：fresh session 时 session_context.recent 只含当前 query（去重后为空），
-    # 而注入 history 因 recent 非空被跳过 → 此时回退注入 history，避免会话线索丢失
     if not recent:
         recent = [
             m for m in (request_input.get("history") or [])
@@ -739,20 +757,14 @@ async def stream_conversation_pipeline(
             and (m.get("content") or "").strip()
         ]
 
-    # R8/R9/R9.1：条件检索（提问 + 会话记忆判断）。
-    # R9 语义判定优先：统一意图识别器判定时写入 _conv_need_retrieval；
-    # 缺失时回退 _should_retrieve_for_conversation 规则判断。
-    # R9.1：识别器消解的 resolved_query（_conv_resolved_query）供向量检索使用，
-    # 处理编号/指代消解（「第三点有哪些推荐的」→「AI/职场 相关收藏推荐」）。
     judge_need = request_input.get("_conv_need_retrieval")
     should_retrieve = (
         bool(judge_need) if judge_need is not None
         else _should_retrieve_for_conversation(query, recent)
     )
     items: list[dict] = []
-    refs: list[dict] = []
     if should_retrieve:
-        items, refs = await _conditional_retrieve_for_conversation(
+        items, _ = await _conditional_retrieve_for_conversation(
             query, recent, request_input)
 
     emit_trace("qa.conversation_memory", phase="qa", data={
@@ -763,22 +775,12 @@ async def stream_conversation_pipeline(
         "should_retrieve": should_retrieve,
     }, message="读取会话记忆" + (f"，条件检索命中 {len(items)} 条" if should_retrieve else "，纯会话作答"))
 
-    # R9.1 prompt 分流：检索是否为主角取决于查询类型。
-    #   - 推荐/索要内容型（need_retrieval=True，如「第三点有哪些推荐的」）：
-    #     检索到的条目是**用户收藏里该主题的真实内容**，是回答主角。
-    #     关键结构：条目详情作为**独立 system 消息放在消息流末尾**（query 之前），
-    #     权重最高——历史消息里的否定表述（"目前还没有X内容"）可能过时，不能压过
-    #     检索到的真实条目；最近对话压缩为摘要，避免逐条否定干扰。
-    #   - 纯回顾型（need_retrieval=False，如「总结上面的内容」）：检索仅作补充，
-    #     禁止把检索条目当作「上面的内容」总结，总结以最近对话为准。
     is_content_ask = bool(should_retrieve)
     system_prompt = (
         "你是 用户收藏内容知识库的智能助手。用户刚才的问题是询问**当前会话里之前的内容**"
         "（含回顾、复述、总结上文、编号/指代回指等）。\n"
     )
 
-    # LLM 边界翻译（双层消息 §4）：recent（IR dict，含 kind/meta 富信息）
-    # → wire dict；_conversation_brief 仍读 IR 原始形态（只取 role/content）
     from omnibox_agent.services.message_pipeline import (
         convert_to_llm, to_agent_messages)
     recent_wire = convert_to_llm(to_agent_messages(recent))
@@ -786,7 +788,6 @@ async def stream_conversation_pipeline(
     messages: list[dict] = []
 
     if is_content_ask and items:
-        # 最近对话压缩为摘要（保留主题线索，削弱过时否定表述）
         system_prompt += (
             "请结合**最近对话**理解用户指的是哪部分内容，然后以**消息末尾「条目详情」"
             "中检索到的用户收藏条目为准**来回答/推荐——这些条目是用户收藏里该主题的"
@@ -799,7 +800,6 @@ async def stream_conversation_pipeline(
             system_prompt += f"【最近对话摘要】\n{brief}\n"
         messages.append({"role": "system", "content": system_prompt})
         messages.extend(recent_wire)
-        # 条目详情独立 system 消息，放 query 前最后位置（权重最高）
         detail = "【条目详情（用户收藏里该主题的真实内容，据此回答/推荐）】\n"
         for i, it in enumerate(items, 1):
             title = str(it.get("title") or "无标题")
@@ -832,15 +832,11 @@ async def stream_conversation_pipeline(
         messages.append({"role": "user", "content": query})
 
     yield ndjson("thinking", {"phase": "generating", "message": "正在回顾刚才的对话..."})
-    if refs:
-        yield ndjson("references", {"items": refs})
     await emit_event("node_start", phase="qa", node="ConversationMemoryActStep",
                      recent_turns=len(recent), retrieved=len(items),
                      message="基于会话记忆流式作答")
 
     full_text = ""
-    # 二期 3.6：思考流通道（conversation 调用现行为 no_thinking=True，零帧；
-    # 未来开启思考时无需再改管线结构）
     rs_conv = ReasoningStream(get_config().reasoning)
     try:
         from omnibox_agent.services.llm_service import stream_chat
@@ -857,24 +853,25 @@ async def stream_conversation_pipeline(
             yield ndjson("token", {"delta": token})
         for frame in await _drain_reasoning(rs_conv, force=True):
             yield ndjson("reasoning", frame)
-        # 双层消息 §5b：思考全文上树数据源（conversation 路径）
         ctx.artifacts["answer_reasoning"] = rs_conv.text()
         await emit_event("node_done", phase="qa", node="ConversationMemoryActStep",
                          ok=True, duration_ms=int((time.monotonic() - t_start) * 1000),
                          message=f"会话作答完成，耗时 {(time.monotonic() - t_start):.1f}s")
     except Exception as e:
-        log.error("Conversation memory pipeline LLM streaming failed: %s", e)
         await emit_event("node_done", phase="qa", node="ConversationMemoryActStep",
                          ok=False, level="error")
         if not full_text:
-            yield ndjson("error", {
-                "reason": "模型服务暂不可用，请稍后重试",
-                "code": "llm_error",
-            })
+            yield ndjson("error", _report_llm_failure("conversation_memory", e))
             return
 
     if not full_text:
         full_text = "抱歉，暂时无法基于上面的对话回答，请重新描述。"
+
+    retrieval_r = _retrieval_from_details(items)
+    full_text, suggestions, guard = _guard_final_answer(full_text, retrieval_r)
+    final_refs = build_final_references(guard, retrieval_r)
+    if final_refs:
+        yield ndjson("references", {"items": final_refs})
 
     elapsed = round(time.monotonic() - t_start, 2)
     metadata = {
@@ -884,21 +881,20 @@ async def stream_conversation_pipeline(
         "conversation_memory": True,
         "retrieved_items": len(items),
     }
-    # 三期 4.2：finalize 统一经 node_done 事件（会话路径无 skill/gate 副作用，
-    # 保持四条管线发布形态一致）
+    _add_guard_metadata(metadata, guard)
+    if guard.valid_cited_ids:
+        metadata["contentIds"] = [str(cid) for cid in guard.valid_cited_ids]
     await emit_event("node_done", phase="qa", node="finalize",
                      ctx=ctx, metadata=metadata)
-    # 追问模板：单次调用顺带产出，随 done 下发（clean_text 已剥离标记）
-    clean_text, suggestions = _split_suggestions(full_text)
+    trace_set_answer(full_text)
     yield ndjson("done", {
         "sessionId": request_input.get("session_id"),
-        "text": clean_text,
+        "text": full_text,
         "metadata": metadata,
         "suggestions": suggestions,
     })
 
 
-# ---- Streaming creative/DAG pipeline ----
 
 class _CreativeFallback(Exception):
     """DAG 管线需要回退（返回 None / 异常）时抛出的哨兵异常，由调用方决定回退路径。"""
@@ -930,15 +926,12 @@ async def _stream_creative_run(
     from omnibox_agent.app.creative.graph import run_creative_graph
     from omnibox_agent.services.clarify import ClarifySignal, ClarifySessionCounter
 
-    # 工具/审计事件 phase（问题⑤）：DAG 管线内工具事件标 creative
     from omnibox_agent.agent.tool_hooks import set_pipeline_phase
     set_pipeline_phase("creative")
 
     q: asyncio.Queue = asyncio.Queue()
 
-    # Agent 内部计数权威：同 QA 管线处理，覆盖请求透传字段
     clarify_session_id = request_input.get("clarify_session_id")
-    # v2（D2）：无 resume_context 的请求视为新提问，重置该链路计数（防跨问题累计）
     if not request_input.get("resume_context"):
         ClarifySessionCounter.reset(clarify_session_id)
     internal_clarify_count = ClarifySessionCounter.get(clarify_session_id)
@@ -953,11 +946,8 @@ async def _stream_creative_run(
     async def _token_cb(tok):
         await q.put(("token", {"delta": tok}))
 
-    # 二期 3.6：思考流（DAG 四阶段经 CreativeGraphState 透传，见 creative/graph）
     rs = ReasoningStream(get_config().reasoning)
 
-    # 三阶段方案 §11.1：工具生命周期桥接为 tool 帧（共享预算补检可视化，
-    # 与 stream_qa_pipeline 同口径；未知帧类型前端忽略，安全渐进增强）
     from omnibox_agent.agent.events import get_event_bus
     _bus = get_event_bus()
     if _bus is not None:
@@ -985,7 +975,6 @@ async def _stream_creative_run(
     while True:
         try:
             kind, data = await asyncio.wait_for(q.get(), timeout=0.2)
-            # 先吐积压的 reasoning 帧（与队列事件保序：思考先于其后到达的事件）
             for frame in await _drain_reasoning(rs):
                 yield ndjson("reasoning", frame)
             if kind == "token":
@@ -993,7 +982,6 @@ async def _stream_creative_run(
             yield ndjson(kind, data)
             continue
         except asyncio.TimeoutError:
-            # 0.2s 轮询窗 ≈ flush_ms 节流窗：空转时也按时吐思考帧
             for frame in await _drain_reasoning(rs):
                 yield ndjson("reasoning", frame)
         except asyncio.CancelledError:
@@ -1007,8 +995,6 @@ async def _stream_creative_run(
     exc = task.exception()
     if exc is not None:
         if isinstance(exc, ClarifySignal):
-            # 三期 4.2：澄清计数/审计订阅者化（占位快照优先、兜底 incr 不重复
-            # 计数；creative.clarify 审计 trace 与帧上下文字段由订阅者回写）
             event_data = exc.decision.to_event_data()
             ctx_dict = event_data.setdefault("context", {})
             await emit_event(
@@ -1029,48 +1015,62 @@ async def _stream_creative_run(
         full_text = response.get("answer", "")
     for frame in await _drain_reasoning(rs, force=True):
         yield ndjson("reasoning", frame)
-    # 双层消息 §5b：思考全文上树数据源（creative 路径，四阶段拼接）
     ctx.artifacts["answer_reasoning"] = rs.text()
+    allowed_ids: list[int] = []
+    for raw_id in response.get("sources") or []:
+        try:
+            allowed_ids.append(int(raw_id))
+        except (TypeError, ValueError):
+            continue
+    retrieval_r = ctx.artifacts.get("retrieval", RetrievalOutput())
+    perception = ctx.artifacts.get("perception")
+    full_text, suggestions, guard = _guard_final_answer(
+        full_text,
+        retrieval_r,
+        allowed_ids=allowed_ids,
+        required_platform=getattr(perception, "platform", None),
+    )
     metadata = {
         "pipeline": "creative",
         "confidence": response.get("confidence", "normal"),
         "llm_calls": _done_llm_calls(ctx),
         "elapsed_s": round(ctx.elapsed(), 2),
         "creative_rounds": ctx.metrics.get("creative_rounds", 0),
+        "response_mode": request_input.get("response_mode", "standard"),
+        "retrieval_cache_hits": int(
+            ctx.metrics.get("creative_retrieval_cache_hits", 0)),
     }
+    _runtime = ctx.artifacts.get("response_budget")
+    if _runtime is not None and hasattr(_runtime, "snapshot"):
+        metadata["response_budget"] = _runtime.snapshot()
+    _add_guard_metadata(metadata, guard)
     if rs.total_chars:
         metadata["reasoning_chars"] = rs.total_chars
-    # 双层消息 §5c：done 帧 IR 投影字段——引用条目 id
-    from omnibox_agent.services.memory_manager import _extract_content_ids
-    _cids = _extract_content_ids(full_text)
-    if _cids:
-        metadata["contentIds"] = _cids
+    if guard.valid_cited_ids:
+        metadata["contentIds"] = [str(cid) for cid in guard.valid_cited_ids]
 
-    # 三阶段方案 §11.2：正文完成后、done 前发一帧 references（载荷结构同
-    # QA）。contentIds 与 metadata["contentIds"] 同源（正文反提取）；反提取
-    # 为空或详情查询失败则不发帧。
-    if _cids:
+    final_details: list[dict] = []
+    if guard.display_reference_ids:
         try:
             from omnibox_agent.services.retrieval_store import get_content_by_ids
             from omnibox_agent.agent.loop import run_blocking
             _account_ids = request_input.get("account_ids") or ctx.input.get("account_ids") or []
             if _account_ids:
-                _details = await run_blocking(get_content_by_ids, _cids, _account_ids)
-                _refs = [{
-                    "id": it.get("id"),
-                    "title": it.get("title") or "",
-                    "cover": it.get("cover") or "",
-                    "platformName": it.get("platform_name") or "",
-                    "authorName": it.get("author_name") or "",
-                    "originalUrl": it.get("original_url") or "",
-                } for it in _details if it.get("id") is not None]
-                if _refs:
-                    yield ndjson("references", {"items": _refs})
+                final_details = await run_blocking(
+                    get_content_by_ids,
+                    guard.display_reference_ids,
+                    _account_ids,
+                )
         except Exception as e:
             log.warning("Creative references lookup failed (skipped): %s", e)
+    final_refs = build_final_references(
+        guard,
+        retrieval_r,
+        details=final_details,
+    )
+    if final_refs:
+        yield ndjson("references", {"items": final_refs})
 
-    # 三阶段方案 §9/§11 + P2 §17.2：DAG 共享预算补检指标（请求级，跨
-    # reflect 轮累计；P2 起为 RequestToolBudget 对象，语义同口径）
     _loop_budget = ctx.artifacts.get("retrieval_tool_budget")
     if _loop_budget is not None:
         metadata["retrieval_loop"] = {
@@ -1081,29 +1081,36 @@ async def _stream_creative_run(
     missing = response.get("missing") or []
     if missing:
         metadata["missing"] = missing
+    failed = response.get("failed") or []
+    if failed:
+        metadata["failed"] = failed
+    if response.get("degraded_reason"):
+        metadata["degraded_reason"] = response["degraded_reason"]
     if response.get("partial"):
         metadata["partial"] = True
+    if response.get("gaps"):
+        metadata["gaps"] = response["gaps"]
+    if ctx.metrics.get("incremental_resume"):
+        metadata["revision_scope"] = ctx.metrics["incremental_resume"].get(
+            "revision_scope", "")
+    if ctx.metrics.get("creative_stopped_by"):
+        metadata["research_stopped_by"] = ctx.metrics["creative_stopped_by"]
     if request_input.get("resume_context"):
         metadata["resumed_from_clarify"] = True
 
-    # 三期 4.2：finalize 横切字段订阅者化（§5.6 技能可观测字段经
-    # FinalizeMetaSubscriber 追加）
     await emit_event("node_done", phase="creative", node="finalize",
                      ctx=ctx, metadata=metadata)
 
-    # 追问模板：单次调用顺带产出，随 done 下发（clean_text 已剥离标记）
-    clean_text, suggestions = _split_suggestions(full_text)
+    trace_set_answer(full_text)
     yield ndjson("done", {
         "sessionId": request_input.get("session_id"),
-        "text": clean_text,
+        "text": full_text,
         "metadata": metadata,
         "suggestions": suggestions,
     })
 
 
-# 三期 4.2：_add_skill_metadata 收编至 services/event_subscribers.py；
-# 此处保留 re-export（agent/stream_pipeline.py shim 兼容期引用）
-from omnibox_agent.services.event_subscribers import (  # noqa: E402,F401
+from omnibox_agent.services.event_subscribers import (
     _add_skill_metadata,
 )
 
@@ -1120,9 +1127,6 @@ async def stream_creative_pipeline(
     thinking 事件，SYNTHESIZE 阶段逐 token 流式输出最终答案（豆包式）。
     """
     query = request_input.get("query", "")
-    # R10：会话指代查询若被判定为 complex 走 DAG，plan 的拆解 query 优先用 LLM
-    # 消解的 resolved_query（「根据第三点的收藏内容进行分析」→「AI/职场 相关收藏
-    # 推荐」，DAG 才能拆出 AI/职场子任务而非「第三点」），无则用原始 query。
     conv_resolved = (request_input.get("_conv_resolved_query") or "").strip()
     if conv_resolved:
         query = conv_resolved
@@ -1136,13 +1140,11 @@ async def stream_creative_pipeline(
         async for event in _stream_creative_run(query, ctx, request_input, skill_manager=skill_manager):
             yield event
     except _CreativeFallback:
-        # Creative pipeline failed — fall back to QA
         ctx.counters["creative_fallback"] = ctx.counters.get("creative_fallback", 0) + 1
         async for event in stream_qa_pipeline(ctx, request_input, skill_manager=skill_manager):
             yield event
 
 
-# ---- Resume pipeline（澄清后恢复作答） ----
 
 async def stream_resume_pipeline(
     ctx: AgentContext,
@@ -1157,8 +1159,7 @@ async def stream_resume_pipeline(
     """
     from omnibox_agent.agent.events import emit_trace
     from omnibox_agent.models.query import QueryUnderstandingResult
-    # 二期 3.2：system prompt 渲染收敛 services/context_builder.py
-    from omnibox_agent.services.context_builder import (  # noqa: F401
+    from omnibox_agent.services.context_builder import (
         build_system_prompt as _build_system_prompt,
     )
     from omnibox_agent.agent.context import RetrievalOutput
@@ -1167,14 +1168,10 @@ async def stream_resume_pipeline(
     query = request_input.get("query", "")
     resume_context = request_input.get("resume_context") or {}
 
-    # ── DAG 澄清 resume：以澄清后的 augmented query 重跑完整 DAG（§4.1.1 回退/重规划） ──
     if resume_context.get("dag"):
         await emit_event("node_start", phase="qa", node="ResumeDagStep")
         yield ndjson("thinking", {"phase": "planning", "message": "正在结合你的补充重新规划..."})
 
-        # v3.1 augmented query：DAG resume 此前直接用 resume 请求的 query 重跑，
-        # 而 resume 的 query 常是用户对澄清的简短作答（如选项 label），重新 plan
-        # 的拆解质量残缺。对齐 _simple_resume：原始问题 + 澄清回答拼接后再进 DAG。
         original_query = (resume_context.get("original_query")
                           or resume_context.get("query") or query)
         answer_text = (request_input.get("answer_text") or "").strip()
@@ -1182,9 +1179,6 @@ async def stream_resume_pipeline(
         if answer_text:
             dag_query = f"{original_query}\n\n【用户澄清补充】{answer_text}"
 
-        # v3.1 增量 resume：reflect 强制澄清的答案按意图映射为局部重做/直接合成
-        # （"直接用当前版本"/裁决类不再全量重跑）；不可映射（token 失效/意图未知/
-        # 非 reflect 强制澄清）自动回退全量重跑（augmented query 路径）
         incremental = None
         try:
             from omnibox_agent.services.clarify import (
@@ -1213,18 +1207,13 @@ async def stream_resume_pipeline(
             })
 
         try:
-            # 队列流式运行 DAG：阶段进度 + Synthesize 逐 token 输出（豆包式）。
-            # v2（D1/D3）：resume 允许在后续节点（reflect/synthesize 等）继续澄清，
-            # 次数由 per-node + total 上限封顶；用户若再补充，会再次进入本 resume 流。
             async for ev in _stream_creative_run(dag_query, ctx, request_input, allow_clarify=True,
                                                  skill_manager=skill_manager):
                 yield ev
         except _CreativeFallback:
-            # 兜底：走简单 resume 作答
             async for ev in _simple_resume(ctx, request_input):
                 yield ev
             return
-        # 可观测性：DAG 澄清被回答并恢复重跑
         emit_trace("clarify.answered", phase="creative", data={
             "type": "dag",
             "phase": resume_context.get("phase"),
@@ -1234,9 +1223,46 @@ async def stream_resume_pipeline(
         })
         return
 
-    # 简单 QA 澄清恢复
     async for ev in _simple_resume(ctx, request_input):
         yield ev
+
+
+def _restore_item_documents(top_items: list[dict], content_map: dict[int, dict]) -> None:
+    """把澄清快照里被剥掉的正文补回来（按命中 chunk id 从索引重取）。
+
+    快照只存 `hit_chunk_ids`（展开时实际用到的块，含命中块与相邻块），这里
+    一次批量取回重渲染——顺序、省略标记、token 上限与首轮完全同一条路径
+    （`chunk_retrieval.render_documents_by_chunk_ids`）。索引不可用时退回
+    MySQL summary，保证条目正文不为空。
+    """
+    ids: list[str] = []
+    for it in top_items:
+        for cid in (it.get("hit_chunk_ids") or []):
+            if cid:
+                ids.append(str(cid))
+    docs: dict[str, str] = {}
+    if ids:
+        try:
+            from omnibox_agent.services.chunk_retrieval import (
+                render_documents_by_chunk_ids,
+            )
+
+            docs = render_documents_by_chunk_ids(ids)
+        except Exception as e:
+            log.warning("resume: chunk refetch failed (%d ids): %s", len(ids), e)
+    for it in top_items:
+        if (it.get("document") or "").strip():
+            continue
+        nid = str(it.get("note_id") or it.get("content_id") or "")
+        doc = docs.get(nid, "")
+        if not doc:
+            cid = it.get("content_id")
+            detail = content_map.get(cid) if isinstance(cid, int) else None
+            if detail is None and isinstance(cid, str) and cid.isdigit():
+                detail = content_map.get(int(cid))
+            doc = str((detail or {}).get("summary") or "")
+        if doc:
+            it["document"] = doc
 
 
 async def _simple_resume(
@@ -1246,13 +1272,11 @@ async def _simple_resume(
     """simple QA 澄清恢复：用后端回传的上下文快照重建 prompt 后流式作答。"""
     from omnibox_agent.agent.events import emit_trace
     from omnibox_agent.models.query import QueryUnderstandingResult
-    # 二期 3.2：system prompt 渲染收敛 services/context_builder.py
-    from omnibox_agent.services.context_builder import (  # noqa: F401
+    from omnibox_agent.services.context_builder import (
         build_system_prompt as _build_system_prompt,
     )
     from omnibox_agent.agent.context import RetrievalOutput
 
-    # 工具/审计事件 phase（问题⑤）：resume 属 qa 阶段
     from omnibox_agent.agent.tool_hooks import set_pipeline_phase
     set_pipeline_phase("qa")
 
@@ -1260,19 +1284,13 @@ async def _simple_resume(
     query = request_input.get("query", "")
     resume_context = request_input.get("resume_context") or {}
 
-    # 三期 4.2：resume 步骤起止经总线发布（qa.step.* → node_*）
     await emit_event("node_start", phase="qa", node="ResumeStep")
 
-    # ── 从上下文快照重建 retrieval + qu ──
     top_items = resume_context.get("top_items") or []
     content_map = resume_context.get("content_map") or {}
     content_map = {int(k): v for k, v in content_map.items()}
     qu_dict = resume_context.get("qu") or {}
 
-    # 三阶段方案 §8.3：完整 QU 重建。新格式快照含全部检索字段（见
-    # clarify.build_clarify_context）；完整性探针 = "platform" in qu_dict。
-    # 旧格式 draft（Redis TTL 窗口内并存）→ 走 legacy 最小重建、不进检索
-    # 循环（零回归，验收 #17）。
     qu_complete = "platform" in qu_dict
     if qu_complete:
         from omnibox_agent.models.query import Intent as _Intent
@@ -1314,20 +1332,14 @@ async def _simple_resume(
             classify_by=qu_dict.get("classify_by"),
         )
 
+    _restore_item_documents(top_items, content_map)
+
     retrieval = RetrievalOutput(
         fused_items=top_items,
         content_map=content_map,
         total_count=len(top_items),
     )
 
-    # ── 三阶段方案 §8.2 + P1 §13：快照为初始候选的检索循环与多查询补充 ──
-    # 快照候选丢弃陈旧排序分（检索已完成一轮，陈旧分跨轮不可比），视为
-    # 初始轮；质量门命中才进循环（资料已足 → 现状等价作答，零回归）。
-    # P1：augmented query 判定为多维度时 retrieve_many 补充快照（快照以
-    # 原问题检索，未覆盖澄清补充的新维度），补充候选并入循环状态、与循环
-    # 共用一次收口（验收 #12）。total_count 保快照值（§5.3 禁止跨轮累加）；
-    # 补检后整体重建 RetrievalOutput（fused_items/content_map/platform_dist
-    # 全重算）。
     import asyncio as _asyncio
     loop_state = None
     degraded = False
@@ -1348,15 +1360,13 @@ async def _simple_resume(
             _initial_candidates.append(_it)
         loop_state = new_loop_state(
             qu_result, _initial_candidates,
-            max_additional_searches=_loop_cfg.max_additional_searches,   # resume 与 QA/DAG 同口径（用户决策 2026-09-04：不单独区分 resume）
+            max_additional_searches=_loop_cfg.max_additional_searches,
             initial_total_count=len(top_items),
         )
-        # P2 §17.1：请求级工具预算挂载（与 QA/DAG 共享同口径）
         from omnibox_agent.services.retrieval_tool_dispatcher import (
             ensure_request_tool_budget)
         loop_state.tool_budget = ensure_request_tool_budget(ctx.artifacts)
 
-        # augmented query（原问题 + 澄清回答上下文）：循环补检决策以它为准。
         _answer_text = (request_input.get("answer_text") or "").strip()
         _loop_qu = qu_result
         if _answer_text:
@@ -1400,9 +1410,6 @@ async def _simple_resume(
                 _loop_task.cancel()
                 raise
 
-        # 补检改变候选后整体重建 RetrievalOutput（一次详情 + 一次
-        # fit_budget 在收口层内）；循环未发生时保持快照口径直接作答
-        # （P0 零回归）。失败 fail-open 回退快照口径。
         if _gate_hit:
             try:
                 retrieval = await run_blocking(
@@ -1419,7 +1426,6 @@ async def _simple_resume(
             except Exception as e:
                 log.warning("Resume finalize failed (fail-open): %s", e)
                 degraded = True
-            # P2 §19：话题检索记忆（收口成功后记录，best-effort）
             try:
                 from omnibox_agent.services.retrieval_memory import record_topic
                 record_topic(
@@ -1427,21 +1433,11 @@ async def _simple_resume(
                     qu_result.resolved_query or query,
                     [it.get("content_id") for it in retrieval.fused_items],
                 )
-            except Exception:  # noqa: BLE001 —— 记忆 best-effort
+            except Exception:
                 pass
         top_items = retrieval.fused_items
         content_map = retrieval.content_map
 
-    # 发送 references（循环/收口判定后发一次，内容 = effective）
-    if top_items:
-        refs = _build_ref_items(retrieval)
-        if refs:
-            yield ndjson("references", {"items": refs})
-
-    # ── v2（D1/D3）：resume 也允许继续澄清（同一问题内多次） ──
-    # 受 per-phase(qa≤3) + total(≤5) 上限约束；judge 携带用户澄清答案
-    # （supplement），防对同一歧义反复追问。need 则发 clarify 事件结束本流，
-    # 用户再答 → 再次 resume → 再次判定，直到上限或歧义消解。
     if request_input.get("clarify_enabled", True) and get_config().clarify.enabled:
         from omnibox_agent.services.clarify import (
             judge_need_clarification,
@@ -1466,24 +1462,20 @@ async def _simple_resume(
             supplement=build_resume_supplement(request_input),
         )
         if decision is not None and decision.need:
-            # v2（R3）：发出前原子占位；若并发已占满上限则放弃二次澄清、直接作答
             reserved = ClarifySessionCounter.try_incr(
                 clarify_session_id, phase="qa",
                 max_total=cfg_clarify.effective_max_total(),
                 max_phase=cfg_clarify.max_per_phase_qa,
             )
             if reserved is not None:
-                # 三阶段方案 §8.3：再澄清 context 用新 effective 重建（快照可能
-                # 已被补检扩充），不复用旧 resume_context；skills 键沿用旧快照。
                 from omnibox_agent.services.clarify import build_clarify_context
                 decision.context = build_clarify_context(
                     retrieval=retrieval, qu_result=qu_result)
+                decision.context["response_mode"] = request_input.get(
+                    "response_mode", "standard")
                 _skills_snap = (resume_context or {}).get("skills")
                 if _skills_snap:
                     decision.context["skills"] = _skills_snap
-                # 三期 4.2：澄清计数/审计订阅者化——try_incr 占位快照经
-                # reserved 传入（订阅者优先消费，不重复计数），帧上下文字段
-                # 与 qa.clarify 审计 trace 由订阅者回写
                 event_data = decision.to_event_data()
                 ctx_dict = event_data.setdefault("context", {})
                 await emit_event(
@@ -1495,7 +1487,6 @@ async def _simple_resume(
                 return
             log.info("Resume clarify reservation rejected (cap reached), answering directly")
 
-    # ── 构建 system prompt + messages ──
     system_prompt = _build_system_prompt(
         qu_result=qu_result,
         top_items=top_items,
@@ -1504,13 +1495,11 @@ async def _simple_resume(
         platform_dist={},
     )
 
-    # §5.5：从 resume_context 恢复技能指令并注入（simple resume 路径）
     skills_snap = resume_context.get("skills")
     if skills_snap and skills_snap.get("instructions"):
         from omnibox_agent.services.skill_service import build_skill_instructions
         system_prompt += build_skill_instructions(skills_snap["instructions"])
 
-    # 追加澄清回答的标注（供 Agent 上下文理解用户补充）
     answer_text = request_input.get("answer_text") or ""
     answer_type = request_input.get("answer_type") or "custom"
     answer_key = request_input.get("answer_key")
@@ -1524,13 +1513,11 @@ async def _simple_resume(
         f"{augment}。请结合该补充与已检索内容给出最终回答。"
     )
 
-    # 记忆系统：会话摘要 + 近期消息注入（§4.3，三条管线统一消费；未启用时无影响）
     session_context = request_input.get("session_context")
     if session_context:
         from omnibox_agent.services.session_store import session_memory_suffix
         system_prompt += session_memory_suffix(session_context)
 
-    # 长期记忆：L1 画像 + L2/L3 召回注入（§12.2；未启用时 long_term 为空，行为不变）
     long_term = request_input.get("long_term")
     if long_term:
         from omnibox_agent.services.memory_manager import (
@@ -1538,7 +1525,6 @@ async def _simple_resume(
         system_prompt += user_profile_suffix(long_term)
         system_prompt += recalled_memories_suffix(long_term)
 
-    # LLM 边界翻译（双层消息 §4）：session recent（IR dict）→ wire dict
     from omnibox_agent.services.message_pipeline import (
         convert_to_llm, to_agent_messages)
 
@@ -1552,7 +1538,6 @@ async def _simple_resume(
     await emit_event("node_start", phase="qa", node="ResumeActStep")
 
     full_text = ""
-    # 二期 3.6：思考流通道（resume 调用现行为 no_thinking=True，零帧）
     rs_resume = ReasoningStream(get_config().reasoning)
     try:
         from omnibox_agent.services.llm_service import stream_chat
@@ -1570,19 +1555,23 @@ async def _simple_resume(
             yield ndjson("token", {"delta": token})
         for frame in rs_resume.drain(force=True):
             yield ndjson("reasoning", frame)
-        # 双层消息 §5b：思考全文上树数据源（resume 路径）
         ctx.artifacts["answer_reasoning"] = rs_resume.text()
     except Exception as e:
-        log.error("Resume pipeline LLM streaming failed: %s", e)
         if not full_text:
-            yield ndjson("error", {
-                "reason": "模型服务暂不可用，请稍后重试",
-                "code": "llm_error",
-            })
+            yield ndjson("error", _report_llm_failure("clarify_resume", e))
             return
 
     if not full_text:
         full_text = "抱歉，暂时无法基于你的补充继续回答，请重新描述。"
+
+    full_text, suggestions, guard = _guard_final_answer(
+        full_text,
+        retrieval,
+        required_platform=qu_result.platform,
+    )
+    final_refs = build_final_references(guard, retrieval)
+    if final_refs:
+        yield ndjson("references", {"items": final_refs})
 
     elapsed = round(time.monotonic() - t_start, 2)
     metadata = {
@@ -1591,36 +1580,60 @@ async def _simple_resume(
         "elapsed_s": elapsed,
         "resumed_from_clarify": True,
     }
-    # 三阶段方案 §9：检索循环指标（未进循环时仅可能带 retrieval_degraded）
+    _add_guard_metadata(metadata, guard)
     from omnibox_agent.services.retrieval_loop import loop_metadata
     metadata.update(loop_metadata(loop_state, degraded=degraded))
-    # 双层消息 §5c：done 帧 IR 投影字段——引用条目 id
-    from omnibox_agent.services.memory_manager import _extract_content_ids
-    _cids = _extract_content_ids(full_text)
-    if _cids:
-        metadata["contentIds"] = _cids
-    # 可观测性：澄清被回答（simple QA resume）
+    if guard.valid_cited_ids:
+        metadata["contentIds"] = [str(cid) for cid in guard.valid_cited_ids]
     emit_trace("clarify.answered", phase="qa", data={
         "type": "simple",
         "answer_type": request_input.get("answer_type"),
         "answer_key": request_input.get("answer_key"),
         "elapsed_ms": int(elapsed * 1000),
     })
-    # 追问模板：单次调用顺带产出，随 done 下发（clean_text 已剥离标记）
-    clean_text, suggestions = _split_suggestions(full_text)
+    trace_set_answer(full_text)
     yield ndjson("done", {
         "sessionId": request_input.get("session_id"),
-        "text": clean_text,
+        "text": full_text,
         "metadata": metadata,
         "suggestions": suggestions,
     })
 
 
-# ---- Helpers ----
 
 def _map_abort_reason(code: str) -> str:
     return {
         "error": "处理失败，请稍后重试",
         "busy": "服务繁忙，请稍后重试",
         "guard": "尚未授权任何账号",
+        "count": "统计数据暂不可用，请稍后重试",
     }.get(code, "处理失败，请稍后重试")
+
+
+
+_LLM_FALLBACK_FRAME = {"reason": "模型服务暂不可用，请稍后重试",
+                       "code": "llm_error"}
+
+
+def _llm_error_frame(exc: BaseException | None = None,
+                     info: dict | None = None) -> dict:
+    """构造 llm_error 帧。``info`` 来自 ctx.flags（QA 图已就地分类）。"""
+    if info:
+        return {
+            "reason": info.get("reason") or _LLM_FALLBACK_FRAME["reason"],
+            "code": info.get("code") or _LLM_FALLBACK_FRAME["code"],
+        }
+    return classify_llm_failure(
+        exc, provider=get_config().default_llm.base_url).to_frame()
+
+
+def _report_llm_failure(stage: str, exc: BaseException) -> dict:
+    """就地把失败原因写进日志与 trace，返回 error 帧。"""
+    failure = classify_llm_failure(
+        exc, provider=get_config().default_llm.base_url)
+    log.error("LLM stream failed at %s [%s]: %s",
+              stage, failure.code, failure.detail or exc)
+    emit_trace("llm.failed", phase="qa", level="error",
+               message=f"{stage} LLM 流式生成失败",
+               data={"code": failure.code, "detail": failure.detail})
+    return failure.to_frame()

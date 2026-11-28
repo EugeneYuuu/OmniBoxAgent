@@ -47,6 +47,8 @@ _MAX_QUERY = 500
 _MAX_MESSAGE = 500
 _MAX_EVENT = 48
 _MAX_TASK_ID = 64
+# 答案文本入库上限（评估够用即可，避免超长答案拖慢批量写/撑大表）
+_MAX_ANSWER = 20000
 
 _DDL = [
     """
@@ -65,6 +67,7 @@ _DDL = [
       duration_ms INT NULL,
       llm_calls  INT NULL,
       rounds     INT NULL,
+      answer     MEDIUMTEXT NULL,
       UNIQUE KEY uk_request_id (request_id),
       KEY idx_user_started (user_code, started_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
@@ -88,10 +91,51 @@ _DDL = [
       KEY idx_user_event (user_code, event, ts)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
+    # 注：ask_trace_feedback（L3 反馈）**不在此处建表**——它由
+    # evaluation/feedback.py 在首次写入时懒创建。原因：_ensure_tables 在每次
+    # 请求落库时调用，若其中任一 CREATE 因权限失败会整体回滚，连带
+    # ask_trace/ask_trace_event 都建不出来（bootstrap 被打断）。反馈表属可选
+    # 能力，必须可缺席而不影响主链路。
 ]
 
 # 敏感字段：绝不允许入库（§3.3 数据脱敏）
 _SENSITIVE_KEYS = {"apiKey", "api_key", "aiConfig", "ai_config", "authorization", "token"}
+
+
+# answer 列可用性缓存：None=未探测 / True=可用 / False=不可用（老库未迁移）
+_answer_col_state: bool | None = None
+
+
+def answer_column_available(force_recheck: bool = False) -> bool:
+    """探测 ask_trace 是否已有 answer 列（缓存；进程内只查一次）。
+
+    ⚠️ 为什么必须"先探测再决定写不写"：存量库的 answer 列要靠 DBA 执行
+    scripts/migrate_eval_schema.sql 补上。若应用账号无 ALTER 权限（实测
+    omnibox_agent@localhost 报 1142 denied），而 UPDATE 又硬编码 answer 列，
+    会导致**终态落库整体失败**——连 status/duration/llm_calls 都写不进去，
+    那是比"没有评估数据"严重得多的回归。故列不在就退回原 UPDATE，
+    保证既有可观测性零损伤。
+    """
+    global _answer_col_state
+    if _answer_col_state is not None and not force_recheck:
+        return _answer_col_state
+    try:
+        with get_engine().begin() as conn:
+            n = conn.execute(text("""
+                SELECT COUNT(*) FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'ask_trace' AND COLUMN_NAME = 'answer'
+            """)).scalar()
+        _answer_col_state = bool(n)
+        if not _answer_col_state:
+            log.info(
+                "trace_store: ask_trace.answer 缺失，评估埋点降级为不落库答案；"
+                "请由 DBA 执行 scripts/migrate_eval_schema.sql 补列后重启进程")
+    except Exception as e:
+        # 探测失败按"不可用"处理，保守退回原 UPDATE（宁可少评估数据，不可坏主流程）
+        _answer_col_state = False
+        log.warning("trace_store: answer column probe failed: %s", e)
+    return _answer_col_state
 
 
 def _ensure_tables() -> None:
@@ -215,19 +259,37 @@ def _flush_batch(items: list[tuple[str, dict]]) -> None:
 
         with engine.begin() as conn:
             # 终态 UPDATE（状态机守卫：仅 running → done/error）
+            # answer 列缺失时（老库未迁移）退回不含 answer 的原语句，
+            # 确保 status/duration/llm_calls 等既有字段照常落库。
+            _with_answer = answer_column_available()
             for row in finals:
-                conn.execute(text("""
-                    UPDATE ask_trace
-                    SET status = :status,
-                        ended_at = :ended_at,
-                        duration_ms = :duration_ms,
-                        llm_calls = :llm_calls,
-                        route = :route,
-                        complexity = :complexity,
-                        rounds = :rounds,
-                        error_msg = :error_msg
-                    WHERE request_id = :request_id AND status = 'running'
-                """), row)
+                if _with_answer:
+                    conn.execute(text("""
+                        UPDATE ask_trace
+                        SET status = :status,
+                            ended_at = :ended_at,
+                            duration_ms = :duration_ms,
+                            llm_calls = :llm_calls,
+                            route = :route,
+                            complexity = :complexity,
+                            rounds = :rounds,
+                            error_msg = :error_msg,
+                            answer = :answer
+                        WHERE request_id = :request_id AND status = 'running'
+                    """), row)
+                else:
+                    conn.execute(text("""
+                        UPDATE ask_trace
+                        SET status = :status,
+                            ended_at = :ended_at,
+                            duration_ms = :duration_ms,
+                            llm_calls = :llm_calls,
+                            route = :route,
+                            complexity = :complexity,
+                            rounds = :rounds,
+                            error_msg = :error_msg
+                        WHERE request_id = :request_id AND status = 'running'
+                    """), {k: v for k, v in row.items() if k != "answer"})
 
             # 事件批量 INSERT
             if events:
@@ -350,6 +412,8 @@ def persist_trace_end(recorder: Any, *, status: str = "done", error_msg: str | N
         "complexity": getattr(recorder, "complexity", None),
         "rounds": getattr(recorder, "rounds", None),
         "error_msg": _truncate(error_msg, _MAX_MESSAGE),
+        # 答案文本：评估数据源，超长截尾（防单条过大拖慢批量写）
+        "answer": _truncate(getattr(recorder, "answer", None), _MAX_ANSWER),
     }
     _events.put(("final", final_row))
 

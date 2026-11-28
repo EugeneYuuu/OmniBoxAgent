@@ -90,11 +90,16 @@ async def reflect(
         and (r.section_text or r.coverage_status == "empty" or r.degraded_reason)
     }
 
+    coverage = _assess_all_coverage(plan_tasks, results)
     if not section_results:
-        return ReflectResult(all_pass=True, all_empty=True)
+        return ReflectResult(
+            coverage=coverage,
+            all_pass=False,
+            all_empty=bool(coverage) and all(
+                value == "empty" for value in coverage.values()),
+        )
 
     # ① Coverage (rule-based, zero LLM)
-    coverage = _assess_all_coverage(plan_tasks, results)
 
     # ②③④ 三次批量 LLM 检查并行（输入相互独立：都只吃 section_results +
     # plan_tasks，不读彼此输出；各函数内部 fail-open，异常不会冒泡取消兄弟
@@ -184,11 +189,29 @@ def _assess_all_coverage(
             coverage[t.id] = "empty"
         elif r.coverage_status == "empty":
             coverage[t.id] = "empty"
+        elif r.coverage_status == "sparse":
+            coverage[t.id] = "sparse"
         elif len(r.sources) == 0:
+            coverage[t.id] = "sparse"
+        elif not _has_allowed_evidence(r):
+            # A prose section without claim-level evidence cannot pass the
+            # evidence gate, even when retrieval returned candidate IDs.
             coverage[t.id] = "sparse"
         else:
             coverage[t.id] = "sufficient"
     return coverage
+
+
+def _has_allowed_evidence(result: SubResult) -> bool:
+    sources = {str(source) for source in (result.sources or []) if source}
+    for item in result.evidence or []:
+        if item.source_kind == "external":
+            if item.source or item.quote:
+                return True
+            continue
+        if item.content_id and item.content_id in sources and item.quote:
+            return True
+    return False
 
 
 # ── ② Compliance (batch LLM) ────────────────────────────────────────────
@@ -949,11 +972,15 @@ def _split_sentences_simple(text: str) -> list[str]:
 def _build_source_text(task_id: str, all_results: dict[str, SubResult]) -> str:
     """Build source text from a task's sources for hallucination cross-check."""
     r = all_results.get(task_id)
-    if not r or not r.sources:
+    if not r:
         return ""
-    # In a full implementation, we'd load the actual content from sources.
-    # For now, return the section_text itself as a proxy (hallucination
-    # detection will be more effective once source content is available).
+    evidence_text = "\n".join(
+        f"{item.claim}\n{item.quote}"
+        for item in (r.evidence or [])
+        if item.quote or item.claim
+    )
+    if evidence_text:
+        return evidence_text
     return r.section_text or ""
 
 

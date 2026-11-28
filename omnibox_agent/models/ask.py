@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -22,6 +22,10 @@ class AskRequest(BaseModel):
     user_id: str = Field(..., alias="userId")
     favorite_only: bool = Field(default=True, alias="favoriteOnly")
     scope: str = Field(default="favorite")
+    # 响应档位。缺省保持历史行为（standard）；resume 时由原澄清快照覆盖。
+    response_mode: Literal["quick", "standard", "deep"] | None = Field(
+        None, alias="responseMode",
+    )
 
     # 追踪契约（docs/ask-trace-technical-design.md §3.1）：request_id 由后端
     # AiController 生成（req_ + 32hex）并经 body 透传；Agent 校验失败或缺省时自生成。
@@ -80,6 +84,7 @@ class RefItem(BaseModel):
     platform_name: str | None = Field(None, alias="platformName")
     author_name: str | None = Field(None, alias="authorName")
     original_url: str | None = Field(None, alias="originalUrl")
+    collected_at: str | None = Field(None, alias="collectedAt")
 
     class Config:
         populate_by_name = True

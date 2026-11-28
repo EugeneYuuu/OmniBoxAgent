@@ -1,10 +1,14 @@
-"""v4.1 Layer 0 Ingestion Pipeline.
+"""Layer 0 入库管线：媒体解析 + 切分索引写入。
 
 Core functions:
-  - store_vectors(): Multi-vector upsert (vec_main + vec_media) with fingerprint
+  - store_vectors(): 切分写入（委托 `services/chunk_index.index_note`）
   - reindex_note(): Read-modify-write critical section with per-note lock
   - parse_one_image(): Single image MCP call + summary
   - ingest_note(): Main entry point (concurrent image parse + video fire-and-forget)
+
+向量写入只有一条路：chunk 级索引（`chunking/` 五段管线 → `chunking.indexer`）。
+旧的「一篇笔记三条向量」（`{id}#main` / `#media` / `#comments`）已废除——索引
+粒度是 chunk，笔记级条目由检索侧按 `parent_id` 展开重建（`chunk_retrieval`）。
 
 Concurrency safety (v4.0 P1-4 fix):
   Both write paths share the same per-note lock:
@@ -17,272 +21,62 @@ Concurrency safety (v4.0 P1-4 fix):
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 from typing import Any, Callable
 
 import httpx
 
 from omnibox_agent.core.config import get_config
-from omnibox_agent.models.note import (
-    ImageRef,
-    VideoRef,
-    NoteRecord,
-    MediaStatus,
-    compute_index_fingerprint,
-    dedupe_by_cdn_hash,
-)
+from omnibox_agent.models.note import ImageRef, NoteRecord, dedupe_by_cdn_hash
 from omnibox_agent.services.note_lock import get_note_lock
 from omnibox_agent.services.mcp_wrapper import mcp_limited_call
-from omnibox_agent.services import chroma_store
-from omnibox_agent.services.embedding_service import embed_text, embed_texts
 
 log = logging.getLogger(__name__)
 
 
-# ── Helpers ──────────────────────────────────────────────────────────────
 
-def _note_main_id(note_id: str) -> str:
-    """ChromaDB vector ID for the main vector."""
-    return f"{note_id}#main"
+async def store_vectors(note: NoteRecord) -> Any:
+    """把一篇笔记的 chunk 索引进向量库（幂等 + 批次级全或无）。
 
-
-def _note_media_id(note_id: str) -> str:
-    """ChromaDB vector ID for the media vector."""
-    return f"{note_id}#media"
-
-
-def _note_comments_id(note_id: str) -> str:
-    """ChromaDB vector ID for the comments vector."""
-    return f"{note_id}#comments"
-
-
-def _all_media_parsed(note: NoteRecord) -> bool:
-    """Check if all media items are parsed (not pending)."""
-    return note.all_media_parsed()
-
-
-def _collect_parsed_media(note: NoteRecord) -> list[str]:
-    """Collect all successfully parsed media texts."""
-    return note.collect_parsed_media()
-
-
-def _build_metadata(note: NoteRecord, vec_type: str) -> dict:
-    """Build ChromaDB metadata for a vector.
-
-    Metadata is shared between main and media vectors, differing only in vec_type.
-    All fields needed for filtering at query time are included.
-    """
-    return {
-        "note_id": note.id,
-        "content_id": note.id,       # Backward compat
-        # user_id is the user_code (str) for tenant isolation; stored as-is so
-        # vector_search(user_id=<user_code>) tenant filtering matches ChromaDB.
-        "user_id": note.user_id,
-        "account_ids": ",".join(note.account_ids),
-        "platform": note.platform,
-        "platform_name": note.platform_name,
-        "title": note.title[:200],
-        "author_name": note.author_name,
-        "cover_url": note.cover_url,
-        "original_url": note.original_url,
-        "collected_at": note.collected_at,
-        # 数值时间戳（epoch 秒）：ChromaDB 的 $gte/$lte 仅支持数值比较，
-        # collected_at 字符串过滤会直接抛错（时间窗查询全空的根因）。
-        "collected_ts": _parse_collected_ts(note.collected_at),
-        "tags": note.tags,
-        "vec_type": vec_type,
-        "has_image": bool(note.images),
-        "has_video": bool(note.videos),
-        "parsed": _all_media_parsed(note),
-        "index_version": get_config().ingestion.index_version,
-    }
-
-
-def _bump_vector_version(user_id: str = "") -> None:
-    """向量写入提交成功后递增向量版本（P2 §19：完整检索缓存失效）。
-
-    带属主递增：只失效该用户的缓存（防缓存雪崩，§19 语义不变）。
-    """
-    try:
-        from omnibox_agent.services.retrieval_cache import bump_vector_version
-        bump_vector_version(user_id or None)
-    except Exception:  # noqa: BLE001 —— 版本递增 best-effort，不阻断摄入
-        pass
-
-
-def _parse_collected_ts(collected_at: str) -> int:
-    """Parse collected_at string (CST naive datetime) to epoch seconds.
-
-    Formats handled: "2026-08-17 12:00:16.653531" / "2026-08-17 12:00:16" /
-    ISO variants. Returns 0 on failure (never raises — metadata write must
-    not break ingestion).
-    """
-    if not collected_at:
-        return 0
-    from datetime import timezone, timedelta
-    cst = timezone(timedelta(hours=8))
-    s = str(collected_at).replace("T", " ").strip()
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
-        try:
-            from datetime import datetime as _dt
-            dt = _dt.strptime(s[:26 if ".%f" in fmt else len(s)], fmt)
-            return int(dt.replace(tzinfo=cst).timestamp())
-        except ValueError:
-            continue
-    return 0
-
-
-# ── Multi-vector store ──────────────────────────────────────────────────
-
-async def store_vectors(note: NoteRecord, media_text: str) -> None:
-    """Multi-vector upsert: main text, media text, and comments are embedded separately.
-
-    v4.1 Section 3.1 & 3.3:
-      - vec_main = embed(title + content) — topic vector, not diluted by media/comments
-      - vec_media = embed(media summaries) — multimedia entry point (optional)
-      - vec_comments = embed(comments) — social context vector (optional)
-      - Fingerprint covers main_text + media_text + comments_text + parsed state + INDEX_VERSION
+    切分与写入的细节全在 `chunk_index.index_note`：doc_hash 判整篇未变、
+    chunk_hash 判单块未变、分批 ≤16 条、失败批次整体不入库。本函数只负责
+    "锁内调用 + 失败不抛"。
 
     MUST be called within get_note_lock(note.id) — see reindex_note.
     """
-    cfg = get_config()
-    main_text = note.main_text
-    comments_text = note.comments_text
-    all_parsed = _all_media_parsed(note)
+    from omnibox_agent.services.chunk_index import index_note
 
-    # Build vectors to upsert (skip empty texts — prevents embedding API 400
-    # on empty strings and Chroma upsert length mismatch).
-    vectors_to_embed = []
-    vector_specs = []
-
-    if main_text.strip():
-        vectors_to_embed.append(main_text)
-        vector_specs.append({
-            "id": _note_main_id(note.id),
-            "text": main_text,
-            "meta": _build_metadata(note, "main"),
-        })
-
-    if media_text:
-        vectors_to_embed.append(media_text)
-        vector_specs.append({
-            "id": _note_media_id(note.id),
-            "text": media_text,
-            "meta": _build_metadata(note, "media"),
-        })
-
-    if comments_text:
-        vectors_to_embed.append(comments_text)
-        vector_specs.append({
-            "id": _note_comments_id(note.id),
-            "text": comments_text,
-            "meta": _build_metadata(note, "comments"),
-        })
-
-    if not vectors_to_embed:
-        log.warning("store_vectors: note=%s has no content to embed, skipping", note.id)
-        return
-
-    # Batch embed (more efficient than sequential)
-    embeddings = embed_texts(vectors_to_embed)
-
-    # Compute fingerprint BEFORE upsert so it goes into the single batch call.
-    fp = compute_index_fingerprint(
-        main_text=main_text,
-        media_text=media_text,
-        comments_text=comments_text,
-        all_parsed=all_parsed,
-        index_version=cfg.ingestion.index_version,
-        salt=cfg.fingerprint_salt,
-    )
-
-    # Inject fingerprint into the main vector's metadata (single upsert).
-    # Modify vector_specs[0]["meta"] in place so the upsert below writes
-    # everything (vectors + fingerprint) once.
-    vector_specs[0]["meta"] = dict(vector_specs[0]["meta"], fingerprint=fp)
-
-    # Upsert each vector — handle partial embedding failures explicitly
-    # so no vector spec is silently skipped and lengths stay aligned
-    # (the old zip() truncated to the shortest list; a bare filter on
-    # embeddings desynced ids vs embeddings → Chroma "Unequal lengths").
-    if len(embeddings) == len(vector_specs):
-        ids, embs, metas, docs = [], [], [], []
-        for spec, emb in zip(vector_specs, embeddings):
-            if emb:
-                ids.append(spec["id"])
-                embs.append(emb)
-                metas.append(spec["meta"])
-                docs.append(spec["text"])
-            else:
-                log.warning(
-                    "store_vectors: embedding failed for %s, vector not upserted",
-                    spec["id"],
-                )
-        if ids:
-            chroma_store.upsert_vectors(ids, embs, metas, docs)
-            _bump_vector_version(note.user_id)
+    res = await index_note(note)
+    if res.status == "failed":
+        log.warning("store_vectors: note=%s index failed reason=%s", note.id,
+                    res.reason or "-")
     else:
-        # Partial batch failure — upsert individually, warn on failed embeddings
-        failed_count = 0
-        upserted = 0
-        for i, spec in enumerate(vector_specs):
-            emb = embeddings[i] if i < len(embeddings) else None
-            if emb:
-                chroma_store.upsert_vectors(
-                    [spec["id"]], [emb], [spec["meta"]], [spec["text"]]
-                )
-                upserted += 1
-            else:
-                failed_count += 1
-                log.warning(
-                    "store_vectors: embedding failed for %s (index %d/%d), "
-                    "vector not upserted",
-                    spec["id"], i, len(vector_specs),
-                )
-        if upserted:
-            _bump_vector_version(note.user_id)
-        if failed_count:
-            log.warning(
-                "store_vectors: note=%s, %d/%d embeddings failed",
-                note.id, failed_count, len(vector_specs),
-            )
-
-    log.debug("store_vectors: note=%s, vectors=%d, fp=%s, parsed=%s",
-              note.id, len(vector_specs), fp, all_parsed)
-
-    # Also upsert BM25 text in MySQL (if we have write access)
-    # Note: Currently MySQL is read-only from OmniBoxAgent's perspective.
-    # BM25 search uses the existing FULLTEXT index on content_items table,
-    # which is maintained by OmniHub_server. The media_text augmentation
-    # would require either a new table or an API to OmniHub_server.
-    # For now, BM25 operates on original content only — media enrichment
-    # benefits vector search primarily.
+        log.info("store_vectors: note=%s status=%s chunks=%d/%d",
+                 note.id, res.status, res.indexed_chunks, res.skipped_chunks)
+    return res
 
 
-# ── Reindex critical section ────────────────────────────────────────────
 
 async def reindex_note(
     note_id: str,
-    new_media: list[str],
     mark_done: Callable[[NoteRecord], None] | None = None,
     note_loader: Callable[[str], NoteRecord | None] | None = None,
-) -> None:
-    """Read-modify-write critical section: load → mark → collect → store.
+) -> Any:
+    """Read-modify-write critical section: load → mark → store.
 
-    v4.1 Section 3.1:
-      - Lock acquired INSIDE this function (per-note lock, shared by all write paths)
-      - Expensive operations (summary LLM) must be done OUTSIDE — pass results in new_media
-      - mark_done callback flips parsed state BEFORE collect (fingerprint depends on it)
+    - Lock acquired INSIDE this function (per-note lock, shared by all write paths)
+    - Expensive operations (summary LLM) must be done OUTSIDE the lock — the
+      result is carried into the lock through `mark_done`（把解析文本挂回
+      media 对象），这样切分器直接从 note 读到完整媒体文本，不需要再传一份
+      "外部拼好的 media_text"（旧实现的 `new_media` 参数即此用途，已废除：
+      它把多条媒体拼成一坨，与"每媒体一个 chunk"的索引粒度冲突）。
 
     Args:
         note_id: The note's ID
-        new_media: List of new media summary texts to add (from outside the lock)
-        mark_done: Callback to mark media as parsed (e.g., mark_video_parsed)
+        mark_done: Callback to mark media as parsed (e.g. mark_video_parsed)
         note_loader: Function to load the NoteRecord from storage
     """
     async with get_note_lock(note_id):
-        # Load latest note state inside the lock
         if note_loader:
             note = note_loader(note_id)
         else:
@@ -292,16 +86,10 @@ async def reindex_note(
             log.warning("reindex_note: note %s not found", note_id)
             return
 
-        # Mark parsed state first (fingerprint depends on it)
         if mark_done:
             mark_done(note)
 
-        # Collect all parsed media + new media
-        existing_media = _collect_parsed_media(note)
-        all_media = existing_media + new_media
-        media_text = "\n".join(all_media) if all_media else ""
-
-        await store_vectors(note, media_text)
+        return await store_vectors(note)
 
 
 def _default_note_loader(note_id: str) -> NoteRecord | None:
@@ -320,15 +108,17 @@ def _default_note_loader(note_id: str) -> NoteRecord | None:
         return None
 
 
-# ── Image parsing ───────────────────────────────────────────────────────
 
 async def parse_one_image(img: ImageRef, anchor: str) -> str | None:
     """Parse a single image via vision-mcp-server + summarize if long.
 
     v4.1 Section 3.1:
       - MCP call to vision-mcp-server__analyze_image (param name: `image`)
-      - On success: mark parsed, summarize if >300 chars, return text
+      - On success: mark parsed with the **raw VLM output**, return it
       - On failure: mark failed, return None (don't block the batch)
+
+    不做摘要：切片规范要求 media chunk 的正文 = VLM 原始输出全文（永不截断、
+    不摘要），摘要会把价目表/菜品名等细节丢掉，且每张图多一次 LLM 往返。
 
     Download-403 fallback: 小红书等 CDN 对 vision MCP 的直接下载常返回 403
     (反爬/签名)。先尝试直传 URL（快路径）；若 MCP 返回下载失败/图片错误，
@@ -340,25 +130,25 @@ async def parse_one_image(img: ImageRef, anchor: str) -> str | None:
         anchor: Note title (semantic anchor for summary)
 
     Returns:
-        Summary text (or raw text if short), or None on failure
+        VLM 原始输出全文，失败返回 None。
     """
     try:
         raw = await mcp_limited_call(
             "vision-mcp-server__analyze_image",
-            image=img.url,   # vision-mcp-server 参数名是 image（不是 url）
+            image=img.url,
             focus=anchor,
         )
         if raw and not raw.startswith("["):
             img.mark_parsed(raw)
-            summary = await summarize_if_long(raw, anchor)
-            return summary
+            _cache_media(img, text=raw, status="parsed")
+            return raw
 
-        # MCP returned an error (likely IMAGE_DOWNLOAD_FAILED 403)
         log.warning("parse_one_image: direct URL failed for %s: %s", img.url, str(raw)[:100])
         data_uri = await _download_image_as_data_uri(img.url)
         if not data_uri:
             log.warning("parse_one_image: image download fallback failed for %s", img.url)
             img.mark_failed()
+            _cache_media(img, status="failed", reason="download_failed")
             return None
 
         raw2 = await mcp_limited_call(
@@ -369,15 +159,35 @@ async def parse_one_image(img: ImageRef, anchor: str) -> str | None:
         if not raw2 or raw2.startswith("["):
             log.warning("parse_one_image: base64 retry failed for %s: %s", img.url, str(raw2)[:100])
             img.mark_failed()
+            _cache_media(img, status="failed", reason="vlm_error")
             return None
 
         img.mark_parsed(raw2)
-        summary = await summarize_if_long(raw2, anchor)
-        return summary
+        _cache_media(img, text=raw2, status="parsed")
+        return raw2
     except Exception as e:
         log.warning("parse_one_image failed for %s: %s", img.url, e)
         img.mark_failed()
+        _cache_media(img, status="error", reason=str(e)[:120])
         return None
+
+
+def _cache_media(img: Any, *, text: str = "", status: str = "parsed", reason: str = "") -> None:
+    """把解析结果写进本地缓存（失败不阻断入库）。
+
+    没有这一步，离线回灌时 ImageRef 回到 PENDING，media chunk 恒为 0；
+    换模型重建集合更是直接丢光（详见 services/media_cache.py 的说明）。
+    """
+    try:
+        from omnibox_agent.services.media_cache import get_media_cache, media_key
+
+        key = media_key(getattr(img, "url", "") or "", getattr(img, "cdn_hash", "") or "")
+        get_media_cache().put(
+            key, kind="image", text=text, status=status, reason=reason,
+            url=getattr(img, "url", "") or "",
+        )
+    except Exception as e:
+        log.debug("media cache write failed: %s", e)
 
 
 def _download_image_as_data_uri(url: str, max_bytes: int = 5 * 1024 * 1024) -> str | None:
@@ -423,7 +233,6 @@ def _download_image_as_data_uri(url: str, max_bytes: int = 5 * 1024 * 1024) -> s
         return None
 
 
-# ── Main ingestion entry point ──────────────────────────────────────────
 
 async def ingest_note(note: NoteRecord) -> dict[str, Any]:
     """Main ingestion entry point.
@@ -442,28 +251,28 @@ async def ingest_note(note: NoteRecord) -> dict[str, Any]:
     """
     log.info("Ingesting note %s: %d images, %d videos", note.id, len(note.images), len(note.videos))
 
-    # 1. Parse images concurrently (dedup by CDN hash first)
     deduped_images = dedupe_by_cdn_hash(note.images)
     if deduped_images:
+        sem = asyncio.Semaphore(max(1, get_config().ingestion.media_parse_concurrency))
+
+        async def _parse_limited(img: ImageRef) -> str | None:
+            async with sem:
+                return await parse_one_image(img, note.title)
+
         results = await asyncio.gather(*[
-            parse_one_image(img, note.title) for img in deduped_images
+            _parse_limited(img) for img in deduped_images
         ])
         image_media = [r for r in results if r]
     else:
         image_media = []
 
-    # Propagate parsed status back to original images (dedup may have merged)
-    # Note: dedupe_by_cdn_hash already propagates status to duplicates
 
-    # 2. Synchronous path: original text + image summaries → immediate indexing
-    media_text = "\n".join(image_media) if image_media else ""
     async with get_note_lock(note.id):
-        await store_vectors(note, media_text)
+        index_result = await store_vectors(note)
 
-    log.info("Note %s indexed: %d/%d images parsed, media_text=%d chars",
-             note.id, len(image_media), len(note.images), len(media_text))
+    log.info("Note %s indexed: %d/%d images parsed",
+             note.id, len(image_media), len(note.images))
 
-    # 3. Video: async task, fire-and-forget
     video_tasks_created = 0
     if note.videos:
         from omnibox_agent.services.video_task_store import get_video_task_store
@@ -475,7 +284,6 @@ async def ingest_note(note: NoteRecord) -> dict[str, Any]:
                     "ai-video-notes__ai_notes_create_task",
                     video_url=vid.url,
                 )
-                # Parse task_id from result
                 task_id = _parse_task_id(result)
                 if task_id:
                     vid.task_id = task_id
@@ -486,7 +294,6 @@ async def ingest_note(note: NoteRecord) -> dict[str, Any]:
                         note_title=note.title,
                     )
                     video_tasks_created += 1
-                    # 生产者 → 消费者：新任务入队，串行消费
                     try:
                         from omnibox_agent.services.video_worker import get_video_worker
                         get_video_worker().enqueue(task_id)
@@ -503,6 +310,10 @@ async def ingest_note(note: NoteRecord) -> dict[str, Any]:
         "images_total": len(note.images),
         "videos_queued": video_tasks_created,
         "videos_total": len(note.videos),
+        "index_status": getattr(index_result, "status", "unknown"),
+        "index_reason": getattr(index_result, "reason", ""),
+        "indexed_chunks": getattr(index_result, "indexed_chunks", 0),
+        "skipped_chunks": getattr(index_result, "skipped_chunks", 0),
     }
 
 
@@ -512,54 +323,14 @@ def _parse_task_id(result: str) -> str | None:
     try:
         data = json.loads(result)
         if isinstance(data, dict):
-            # Direct match at top level
             tid = data.get("task_id") or data.get("taskId") or data.get("id")
             if tid:
                 return tid
-            # Nested in data object (e.g. {"success": true, "data": {"task_id": "..."}})
             inner = data.get("data")
             if isinstance(inner, dict):
                 return inner.get("task_id") or inner.get("taskId") or inner.get("id")
     except (json.JSONDecodeError, TypeError):
-        # Maybe it's just a plain string ID
         result = result.strip()
         if result and not result.startswith("[") and len(result) < 100:
             return result
     return None
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# 摘要压缩（二期 3.1 模型层纯化：自 services/llm_langchain.py 迁入，
-# 函数体逐字保留——ingestion 语义归 ingestion 职责）。
-# ═══════════════════════════════════════════════════════════════════════
-
-async def summarize_if_long(text: str, anchor: str) -> str:
-    """Compress text for retrieval indexing if it exceeds SUMMARY_BUDGET.
-
-    On failure, fall back to truncation — never block ingestion.
-    """
-    cfg = get_config()
-    budget = cfg.ingestion.summary_budget
-
-    if len(text) <= budget:
-        return text
-
-    try:
-        from omnibox_agent.services.llm_langchain import _call_llm
-        messages = [
-            {"role": "system", "content": (
-                "你是一个检索索引压缩器。压缩以下内容用于检索索引。"
-                "保留: 名称/品牌/数值/位置/时间等关键实体信息, "
-                "关键事实与数字, "
-                "与笔记主题相关的细节。去掉: 语气词/重复描述/无关闲聊。"
-                f"笔记标题(语义锚点): {anchor}")},
-            {"role": "user", "content": text},
-        ]
-        result = await _call_llm(
-            messages, temperature=0.1, max_tokens=budget * 2,
-            no_thinking=True,
-        )
-        return result.strip()
-    except Exception as e:
-        log.warning("Summary LLM failed, falling back to truncation: %r", e)
-        return text[:budget * 2]  # Truncation fallback — never block ingestion

@@ -203,7 +203,7 @@ async def _exec_comment_search(args: dict, context: dict | None) -> str:
 
     from omnibox_agent.agent.loop import run_blocking
     from omnibox_agent.services.vector_search import vector_search
-    from omnibox_agent.services.filter_utils import max_pool_by_note_id
+    from omnibox_agent.services.chunk_retrieval import aggregate_chunk_hits
     from omnibox_agent.services.retrieval_store import get_content_by_ids
 
     user_id = c.get("user_id", "")
@@ -214,9 +214,11 @@ async def _exec_comment_search(args: dict, context: dict | None) -> str:
     try:
         results = await run_blocking(
             vector_search,
-            query=query, user_id=user_id, n_results=20,
+            query=query, user_id=user_id, n_results=20 * 4,
+            time_start=getattr(qu, "time_range_start", None),
+            time_end=getattr(qu, "time_range_end", None),
             platform=platform, favorite_only=favorite_only,
-            vec_types=["comments"],
+            source_kinds=["comment"],
         )
     except Exception as e:  # noqa: BLE001 —— 检索失败 → isError 反馈
         c["sink"] = {"type": "error", "message": f"comment_search 执行失败：{str(e)[:200]}"}
@@ -228,7 +230,7 @@ async def _exec_comment_search(args: dict, context: dict | None) -> str:
         c["sink"].update(value)
         return value["text"]
 
-    items = await run_blocking(max_pool_by_note_id, results, keep_top=20)
+    items = await run_blocking(aggregate_chunk_hits, results, keep_top=20)
     for it in items:
         it["is_comment_match"] = True
     top_ids = [d.get("content_id") for d in items if d.get("content_id")]
@@ -336,15 +338,19 @@ async def _exec_count_search(args: dict, context: dict | None) -> str:
         c["sink"].update(hit)
         return hit.get("text") or "计数（缓存）"
     from omnibox_agent.agent.loop import run_blocking
-    from omnibox_agent.services.retrieval_store import count_with_filters
-    total = await run_blocking(
-        count_with_filters,
+    from omnibox_agent.services.retrieval_store import count_with_filters_checked
+    result = await run_blocking(
+        count_with_filters_checked,
         account_ids=c.get("account_ids") or [],
         time_start=getattr(qu, "time_range_start", None),
         time_end=getattr(qu, "time_range_end", None),
         platform=getattr(qu, "platform", None),
         favorite_only=bool((c.get("request_input") or {}).get("favorite_only", True)),
+        keywords=list(getattr(qu, "keywords", []) or []),
     )
+    if not result.ok:
+        raise RuntimeError(f"count unavailable: {result.error}")
+    total = result.total
     fact = {
         "tool": "count_search",
         "query": args.get("query") or "",
@@ -352,6 +358,7 @@ async def _exec_count_search(args: dict, context: dict | None) -> str:
             "platform": getattr(qu, "platform", None),
             "time_start": _iso(getattr(qu, "time_range_start", None)),
             "time_end": _iso(getattr(qu, "time_range_end", None)),
+            "keywords": list(getattr(qu, "keywords", []) or []),
         },
         "total_count": int(total),
     }
@@ -384,6 +391,7 @@ async def _exec_expand_related(args: dict, context: dict | None) -> str:
 
     from omnibox_agent.agent.loop import run_blocking
     from omnibox_agent.services.vector_search import vector_search
+    from omnibox_agent.services.chunk_retrieval import aggregate_chunk_hits
     emb = await run_blocking(_fetch_anchor_embedding, anchor, user_id)
     if emb is None:
         c["sink"] = {"type": "error",
@@ -391,10 +399,15 @@ async def _exec_expand_related(args: dict, context: dict | None) -> str:
         return f"锚点 content://{anchor} 不存在"
 
     def _run_search() -> list[dict]:
-        # 同租户向量近邻召回：锚点现有向量作 query（§17 算法定义）
-        return vector_search(
-            query="", user_id=user_id, n_results=limit + 2,
-            query_emb=emb, vec_types=["main", "media"], max_pool=True)
+        # 同租户向量近邻召回：锚点现有 chunk 向量作 query（§17 算法定义）。
+        # n_results 按 chunk 口径放大，聚合后取前 limit 条笔记。
+        hits = vector_search(
+            query="", user_id=user_id, n_results=(limit + 2) * 4,
+            time_start=getattr(base_qu, "time_range_start", None),
+            time_end=getattr(base_qu, "time_range_end", None),
+            platform=getattr(base_qu, "platform", None),
+            query_emb=emb, source_kinds=["body", "media"])
+        return aggregate_chunk_hits(hits, keep_top=limit + 2)
 
     hits = await run_blocking(_run_search)
     items: list[dict] = []
@@ -416,30 +429,39 @@ async def _exec_expand_related(args: dict, context: dict | None) -> str:
 
 
 def _fetch_anchor_embedding(anchor_content_id: int, user_id: str) -> list[float] | None:
-    """取锚点内容在本租户内的现有向量（优先 main 向量）。
+    """取锚点内容在本租户内的某个 chunk 向量（优先正文块 body）。
 
     同步函数，经 run_blocking 调用。找不到（内容不存在 / 无向量 / 跨租户）
     返回 None —— expand_related 的锚点 schema（入参 anchor_content_id）。
     """
-    from omnibox_agent.services.chroma_store import get_collection
+    from omnibox_agent.services.chroma_store import resolve_collection
+
     try:
-        coll = get_collection()
+        coll = resolve_collection()
+        # 索引侧统一写 note_id（不再写 content_id）；这里若继续用旧键，
+        # 锚点向量恒取不到，expand_related 会一直返回「无相关内容」。
         fetched = coll.get(
-            where={"$and": [{"content_id": int(anchor_content_id)},
+            where={"$and": [{"note_id": str(anchor_content_id)},
                             {"user_id": user_id}]},
             include=["embeddings", "metadatas"],
         )
-        embs = fetched.get("embeddings") or []
-        metas = fetched.get("metadatas") or []
-        main_idx = None
+        # 注意：Chroma 返回的 embeddings / metadatas 是 numpy 数组或 None，
+        # **不能**写 `x or []`——对多维数组做真值判断会抛
+        # "truth value of an array ... is ambiguous"，被下面的兜底吞成
+        # 「锚点不存在」，于是 expand_related 永远返回「无相关内容」。
+        raw_embs = fetched.get("embeddings")
+        embs = list(raw_embs) if raw_embs is not None else []
+        raw_metas = fetched.get("metadatas")
+        metas = list(raw_metas) if raw_metas is not None else []
+        body_idx = None
         first_idx = None
         for i, meta in enumerate(metas):
             if first_idx is None:
                 first_idx = i
-            if (meta or {}).get("vec_type") == "main":
-                main_idx = i
+            if (meta or {}).get("source_kind") == "body":
+                body_idx = i
                 break
-        idx = main_idx if main_idx is not None else first_idx
+        idx = body_idx if body_idx is not None else first_idx
         if idx is None or idx >= len(embs) or embs[idx] is None:
             return None
         return list(embs[idx])

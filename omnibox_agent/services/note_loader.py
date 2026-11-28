@@ -30,13 +30,10 @@ def load_note_by_id(note_id: str | int) -> NoteRecord | None:
     """
     session = get_session()
     try:
-        # GROUP_CONCAT 默认上限 1024 字节，标签多时截断 metadata tags；
-        # 放宽到 64KB（连接级，best-effort，失败不阻断查询）。
         try:
             session.execute(text("SET SESSION group_concat_max_len = 65535"))
         except Exception:
             pass
-        # Load content item
         row = session.execute(
             text("""
                 SELECT c.id, c.title, c.summary, c.platform, c.platform_name,
@@ -63,7 +60,6 @@ def load_note_by_id(note_id: str | int) -> NoteRecord | None:
 
         data = dict(row._mapping)
 
-        # Load images
         img_rows = session.execute(
             text("""
                 SELECT id, image_url, sort_order
@@ -85,9 +81,6 @@ def load_note_by_id(note_id: str | int) -> NoteRecord | None:
                 cdn_hash=cdn_hash,
             ))
 
-        # 封面图兜底：多数同步内容没有 content_images（feed 卡片不返回图片列表），
-        # 但 cover 封面通常含关键视觉信息（如菜品/店名/文字）。有 content_images
-        # 时不重复加 cover（第一张图通常就是封面）；无图时把 cover 作为唯一图片源。
         cover_url = (data.get("cover") or "").strip()
         if cover_url and not images:
             images.append(ImageRef(
@@ -97,7 +90,6 @@ def load_note_by_id(note_id: str | int) -> NoteRecord | None:
                 cdn_hash=_compute_cdn_hash(cover_url),
             ))
 
-        # Build video ref if video_url exists
         videos = []
         if data.get("video_url"):
             videos.append(VideoRef(
@@ -106,21 +98,18 @@ def load_note_by_id(note_id: str | int) -> NoteRecord | None:
                 note_id=str(note_id),
             ))
 
-        # Load comments from content_comments (ParseVideoLink 解析的评论)
+        _apply_media_cache(images, videos)
+
         comments = _load_comments(int(note_id), session)
 
-        # Tags: content_tags 聚合结果（手动 + AI 统一，逗号分隔字符串）
         tags = data.get("tags") or ""
 
         return NoteRecord(
             id=str(data["id"]),
-            # Public user_code (string) for tenant isolation in ChromaDB,
-            # matching what vector_search filters on. Fall back to the internal
-            # id if the JOIN to users somehow yields no user_code.
             user_id=data.get("user_code") or str(data.get("user_id", "")),
             account_ids=[str(data.get("account_id", ""))],
             title=data.get("title") or "",
-            content=data.get("summary") or "",      # summary is the main content text
+            content=data.get("summary") or "",
             summary=data.get("summary") or "",
             platform=data.get("platform") or "",
             platform_name=data.get("platform_name") or "",
@@ -150,8 +139,6 @@ def load_notes_for_user(user_id: str, account_ids: list[str]) -> list[NoteRecord
 
     session = get_session()
     try:
-        # GROUP_CONCAT 默认上限 1024 字节，标签多时截断 metadata tags；
-        # 放宽到 64KB（连接级，best-effort，失败不阻断查询）。
         try:
             session.execute(text("SET SESSION group_concat_max_len = 65535"))
         except Exception:
@@ -177,7 +164,6 @@ def load_notes_for_user(user_id: str, account_ids: list[str]) -> list[NoteRecord
             {"aids": tuple(account_ids)},
         ).fetchall()
 
-        # Batch-load all comments for these notes (avoids N+1 queries)
         all_note_ids = [int(row._mapping["id"]) for row in rows]
         comments_map = _load_comments_batch(all_note_ids, session)
 
@@ -186,7 +172,6 @@ def load_notes_for_user(user_id: str, account_ids: list[str]) -> list[NoteRecord
             data = dict(row._mapping)
             note_id = str(data["id"])
 
-            # Load images for this note
             img_rows = session.execute(
                 text("""
                     SELECT id, image_url FROM content_images
@@ -206,7 +191,6 @@ def load_notes_for_user(user_id: str, account_ids: list[str]) -> list[NoteRecord
                     cdn_hash=cdn_hash,
                 ))
 
-            # 封面图兜底（同 load_note_by_id）：无 content_images 时用 cover 作图片源
             cover_url = (data.get("cover") or "").strip()
             if cover_url and not images:
                 images.append(ImageRef(
@@ -223,6 +207,8 @@ def load_notes_for_user(user_id: str, account_ids: list[str]) -> list[NoteRecord
                     url=data["video_url"],
                     note_id=note_id,
                 ))
+
+            _apply_media_cache(images, videos)
 
             tags = data.get("tags") or ""
 
@@ -254,11 +240,11 @@ def load_notes_for_user(user_id: str, account_ids: list[str]) -> list[NoteRecord
 
 
 def _load_comments(note_id: int, session) -> list[CommentRef]:
-    """Load comments for a single note from content_comments table.
+    """Load comments (top-level + one level of replies) for a single note.
 
-    Only loads top-level comments (parent_comment_id IS NULL) with their basic
-    info. Sub-comments are not loaded individually — they will be part of the
-    content text if the platform returns them nested.
+    楼中楼要能被 S6 合并（§3.2「子回复并入父评论 chunk」），所以子回复必须
+    进内存：只取 top-level 时，`reply_to` 永远为空，合并逻辑形同虚设。
+    仍只展开一层——深层嵌套的平台本身也很少返回，且一层已覆盖绝大多数语义。
     """
     try:
         rows = session.execute(
@@ -267,21 +253,46 @@ def _load_comments(note_id: int, session) -> list[CommentRef]:
                 FROM content_comments
                 WHERE content_item_id = :cid AND parent_comment_id IS NULL
                 ORDER BY sort_order ASC
-                LIMIT 50
             """),
             {"cid": note_id},
         ).fetchall()
 
         comments = []
+        top_ids: list[str] = []
         for row in rows:
             d = dict(row._mapping)
+            cid = str(d.get("comment_id", ""))
+            if cid:
+                top_ids.append(cid)
             comments.append(CommentRef(
-                comment_id=str(d.get("comment_id", "")),
+                comment_id=cid,
                 content=d.get("content") or "",
                 author_name=d.get("author_name") or "",
                 like_count=d.get("like_count") or 0,
                 create_time=d.get("create_time") or 0,
             ))
+
+        if top_ids:
+            replies = session.execute(
+                text("""
+                    SELECT comment_id, content, author_name, like_count, create_time,
+                           parent_comment_id
+                    FROM content_comments
+                    WHERE content_item_id = :cid AND parent_comment_id IN :pids
+                    ORDER BY create_time ASC
+                """),
+                {"cid": note_id, "pids": tuple(top_ids)},
+            ).fetchall()
+            for row in replies:
+                d = dict(row._mapping)
+                comments.append(CommentRef(
+                    comment_id=str(d.get("comment_id", "")),
+                    content=d.get("content") or "",
+                    author_name=d.get("author_name") or "",
+                    like_count=d.get("like_count") or 0,
+                    create_time=d.get("create_time") or 0,
+                    reply_to=str(d.get("parent_comment_id") or ""),
+                ))
         return comments
     except Exception as e:
         log.debug("_load_comments failed for note %s (table may not exist yet): %s", note_id, e)
@@ -289,42 +300,69 @@ def _load_comments(note_id: int, session) -> list[CommentRef]:
 
 
 def _load_comments_batch(note_ids: list[int], session) -> dict[int, list[CommentRef]]:
-    """Batch-load comments for multiple notes.
+    """Batch-load comments (top-level + one level of replies) for multiple notes.
 
-    Returns dict of note_id -> list of CommentRef (only top-level comments).
+    Returns dict of note_id -> list of CommentRef.
     """
     if not note_ids:
         return {}
     try:
-        rows = session.execute(
-            text("""
-                SELECT content_item_id, comment_id, content, author_name, like_count, create_time
-                FROM content_comments
-                WHERE content_item_id IN :cids AND parent_comment_id IS NULL
-                ORDER BY content_item_id, sort_order ASC
-                LIMIT 1000
-            """),
-            {"cids": tuple(note_ids)},
-        ).fetchall()
-
         result: dict[int, list[CommentRef]] = {}
-        for row in rows:
-            d = dict(row._mapping)
-            cid = d["content_item_id"]
-            if cid not in result:
-                result[cid] = []
-            if len(result[cid]) < 50:
-                result[cid].append(CommentRef(
+        for i in range(0, len(note_ids), 500):
+            part = note_ids[i:i + 500]
+            rows = session.execute(
+                text("""
+                    SELECT content_item_id, comment_id, content, author_name, like_count,
+                           create_time, parent_comment_id
+                    FROM content_comments
+                    WHERE content_item_id IN :cids
+                    ORDER BY content_item_id, parent_comment_id IS NOT NULL, sort_order ASC
+                """),
+                {"cids": tuple(part)},
+            ).fetchall()
+            for row in rows:
+                d = dict(row._mapping)
+                cid = d["content_item_id"]
+                result.setdefault(cid, []).append(CommentRef(
                     comment_id=str(d.get("comment_id", "")),
                     content=d.get("content") or "",
                     author_name=d.get("author_name") or "",
                     like_count=d.get("like_count") or 0,
                     create_time=d.get("create_time") or 0,
+                    reply_to=str(d.get("parent_comment_id") or ""),
                 ))
         return result
     except Exception as e:
         log.debug("_load_comments_batch failed (table may not exist yet): %s", e)
         return {}
+
+
+def _apply_media_cache(images: list, videos: list) -> None:
+    """把本地缓存的 VLM 解析文本挂回 ImageRef / VideoRef（批量查，不 N+1）。
+
+    业务库里没有解析文本列，解析结果存在 `data/media_parse_cache.db`；
+    不补这一步，任何「从 MySQL 重新加载 → 切分」的路径（回灌、视频补写、
+    重建集合）拿到的媒体全是 pending，media chunk 直接消失。
+    """
+    if not images and not videos:
+        return
+    try:
+        from omnibox_agent.services.media_cache import get_media_cache, media_key
+
+        refs = [(obj, media_key(obj.url, getattr(obj, "cdn_hash", "") or "")) for obj in images]
+        refs += [(obj, media_key(obj.url, "")) for obj in videos]
+        entries = get_media_cache().get_many([k for _, k in refs])
+        for obj, key in refs:
+            entry = entries.get(key)
+            if not entry:
+                continue
+            status = entry.get("status")
+            if status == "parsed" and entry.get("text"):
+                obj.mark_parsed(entry["text"])
+            elif status == "failed":
+                obj.mark_failed()
+    except Exception as e:
+        log.debug("_apply_media_cache failed: %s", e)
 
 
 def _compute_cdn_hash(url: str) -> str:
@@ -333,6 +371,5 @@ def _compute_cdn_hash(url: str) -> str:
     Uses the URL path (ignoring query params that may be CDN signatures)
     to identify the same underlying image across different notes.
     """
-    # Strip query parameters (CDN signatures, tokens)
     path = url.split("?")[0].split("#")[0]
     return hashlib.md5(path.encode("utf-8")).hexdigest()

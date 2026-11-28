@@ -1,45 +1,43 @@
-"""Vector search service: ChromaDB nearest neighbor with metadata filtering.
+"""向量近邻检索：chunk 粒度命中，交给 chunk_retrieval 聚合到笔记粒度。
 
-v4.1: Supports multi-vector max-pool aggregation (vec_main + vec_media).
-v4.1 comment supplement: results carry `vec_type` so callers can split
-main/media (primary) from comments (supplementary) after one shared pass.
+检索单元是 chunk（`{note_id}#{source_kind}#{ordinal}`），不是笔记——一条笔记
+可能有多条 chunk 命中。本模块只负责「按过滤条件取回近邻 + 解析元数据」，
+不做去重/展开：那是 `services/chunk_retrieval.py` 的职责（parent 展开需要
+回取同笔记全部 chunk，属于另一次 IO，不该混在 query 里）。
+
+过滤键是 `source_kind`（body / media / comment），旧实现的 `vec_type`
+（main / media / comments）已随多向量写入一起废除。
 """
 
 import logging
 from datetime import datetime
-from typing import Any
 
 from omnibox_agent.core.config import get_config
 from omnibox_agent.services.chroma_store import query_vectors
 from omnibox_agent.services.embedding_service import embed_text
-from omnibox_agent.services.filter_utils import to_chroma_where, max_pool_by_note_id
+from omnibox_agent.services.filter_utils import to_chroma_where
 
 log = logging.getLogger(__name__)
 
 
 def full_candidate_budget(
     user_id: str,
-    vec_types: list[str] | None = None,
+    source_kinds: list[str] | None = None,
     fallback: int | None = None,
+    collection: str | None = None,
 ) -> int:
-    """默认不限制 top-k：按用户库向量总数取全量召回预算。
-
-    用户指令：默认取所有命中数据（除非用户显式限制条数）。ChromaDB 的
-    n_results 必须传具体数值、无法真正"无限"——这里用 count 动态取该
-    用户库的向量总数（min(总数, retrieval_max_candidates) 防御上限兜底），
-    使召回覆盖全部命中而非固定 top-k。count 失败时回退 fallback
-    （默认 unbounded_candidate_n）。
-    """
+    """返回去重后的业务候选笔记数，chunk 数由 vector_fetch_n 再换算。"""
     cfg = get_config()
     if fallback is None:
         fallback = cfg.retrieval.unbounded_candidate_n
     try:
-        from omnibox_agent.services.chroma_store import count_vectors
-        from omnibox_agent.services.filter_utils import to_chroma_where
-        where = to_chroma_where({"user_id": user_id, "vec_types": vec_types or []})
-        total = count_vectors(where=where)
-        if total and total > 0:
-            return max(min(int(total), cfg.retrieval.retrieval_max_candidates), 1)
+        from omnibox_agent.services.chroma_store import count_distinct_notes
+
+        where = to_chroma_where({"user_id": user_id, "source_kinds": source_kinds or []})
+        distinct = count_distinct_notes(where=where, collection=collection)
+        if not distinct or distinct <= 0:
+            return fallback
+        return max(1, min(distinct, cfg.retrieval.retrieval_max_candidates))
     except Exception as e:
         log.warning("full_candidate_budget: count failed (user_id=%s), fallback=%d: %s",
                     user_id, fallback, e)
@@ -55,46 +53,32 @@ def vector_search(
     platform: str | None = None,
     favorite_only: bool = True,
     filters: dict | None = None,
-    max_pool: bool = True,
-    vec_types: list[str] | None = None,
+    source_kinds: list[str] | None = None,
     query_emb: list[float] | None = None,
+    collection: str | None = None,
+    raise_errors: bool = False,
 ) -> list[dict]:
-    """Vector-based search with metadata filtering.
-
-    v4.1 §4: Supports multi-vector max-pool aggregation by default.
-    When max_pool=True, queries vec_main + vec_media + vec_comments, pools by note_id.
-    Use vec_types to restrict which vector types participate (e.g. ["main", "media"]
-    to exclude comment vectors in Phase 1 of two-phase retrieval).
+    """chunk 粒度向量检索（返回原始命中，未聚合、未展开）。
 
     Args:
         query: Clean query text for embedding.
         user_id: user_code (str) for tenant isolation.
-        n_results: Number of results per vector type.
-        time_start: Optional collected_at lower bound.
-        time_end: Optional collected_at upper bound.
-        platform: Optional platform filter.
-        favorite_only: Only return favorite items.
-        filters: Optional unified filters dict (overrides individual params).
-        max_pool: If True, query selected vec_types and max-pool by note_id.
-        vec_types: Explicit list of vec_type values to query (e.g. ["main", "media"]).
-                   When None, all types are queried (main + media + comments).
-        query_emb: Pre-computed query embedding. 调用方在同 query 多通道检索
-                   时传入，避免重复调用 embedding API（一次几百 ms）；
-                   None 时内部现算（既有调用方零改动）。
+        n_results: 取回的 chunk 条数（笔记级预算见 `full_candidate_budget`）。
+        source_kinds: 限定 chunk 来源（["body","media"] 排除评论通道）。
+        query_emb: 预计算的查询向量（同 query 多通道检索复用，避免重复调
+                   embedding API）；None 时内部现算。
+        collection: 目标集合；None = 当前生效集合。
 
     Returns:
-        List of dicts: {content_id, score, metadata..., vec_type}
-        Each hit carries its vec_type ("main" | "media" | "comments") so
-        callers can separate primary (main/media) from supplementary
-        (comments) matches after the shared pass.
+        List of dicts：chunk 级命中，含 `chunk_id / note_id / source_kind /
+        ordinal / document` 与笔记级元数据（title / platform / ...）。
+        调用方需经 `chunk_retrieval.aggregate_chunk_hits` 聚合到笔记粒度。
     """
-    # Generate query embedding（优先复用调用方已算好的向量）
     query_emb = query_emb or embed_text(query)
     if not query_emb:
         log.warning("Query embedding failed, vector search unavailable")
         return []
 
-    # Build unified filters dict
     if filters is None:
         filters = {
             "user_id": user_id,
@@ -104,64 +88,37 @@ def vector_search(
             "favorite_only": favorite_only,
         }
 
-    all_hits: list[dict] = []
-
-    # Build filter: exclude vec_type from it, handle vec_types separately
-    base_filters = {k: v for k, v in filters.items() if k not in ("vec_type", "vec_types")}
-    if vec_types:
-        # Explicit vec_types list — inject into ChromaDB where as $in filter
-        base_filters["vec_types"] = vec_types
+    base_filters = {k: v for k, v in filters.items() if k not in ("source_kind", "source_kinds")}
+    if source_kinds:
+        base_filters["source_kinds"] = source_kinds
     where_filter = to_chroma_where(base_filters)
 
-    if max_pool:
-        log.debug("Vector search (max_pool): where=%s, vec_types=%s, n_results=%d",
-                  where_filter, vec_types, n_results)
-
-        try:
-            results = query_vectors(
-                query_embedding=query_emb,
-                n_results=n_results * 2,  # Over-fetch since we'll dedup
-                where=where_filter,
-            )
-            all_hits = _parse_results(results)
-            all_hits = max_pool_by_note_id(all_hits, keep_top=n_results)
-        except Exception as e:
-            log.error("Vector search (max_pool) failed: %s", e)
-            return []
-    else:
-        # Single-query mode: main 和 media 不去重，各自独立返回。
-        # 同一 content_id 的两条向量各自分配 rank 进入 RRF，分数累加
-        # ——这就是"两个向量放一起当一个内容计算分数"。
-        # over-fetch 2x：main+media 混排占双倍位置，保证去重后仍有足够 content_id。
-        # 但 n_results 不超过 ChromaDB 总量（时间列举查询时 candidate_n 可能已
-        # 抬到全库，再 *2 无意义，ChromaDB 也只返回实际拥有的量）。
-        over_fetch = min(n_results * 2, n_results + 200)
-        log.debug("Vector search: where=%s, vec_types=%s, n_results=%d (over_fetch=%d)",
-                  where_filter, vec_types, n_results, over_fetch)
-
-        try:
-            results = query_vectors(
-                query_embedding=query_emb,
-                n_results=over_fetch,
-                where=where_filter,
-            )
-            all_hits = _parse_results(results)
-        except Exception as e:
-            log.error("Vector search failed: %s", e)
-            return []
-
-    return all_hits
+    log.debug("Vector search: where=%s, source_kinds=%s, n_results=%d",
+              where_filter, source_kinds, n_results)
+    try:
+        results = query_vectors(
+            query_embedding=query_emb,
+            n_results=max(1, int(n_results)),
+            where=where_filter,
+            collection=collection,
+        )
+    except Exception as e:
+        log.error("Vector search failed: %s", e)
+        if raise_errors:
+            raise
+        return []
+    return _parse_results(results)
 
 
 def _parse_results(results: dict) -> list[dict]:
-    """Parse ChromaDB query results into a list of dicts.
+    """Parse ChromaDB query results into chunk hit dicts.
 
     ChromaDB returns:
     {
-        "ids": [["id1", "id2", ...]],
-        "distances": [[0.1, 0.2, ...]],
-        "metadatas": [[{...}, {...}, ...]],
-        "documents": [["text1", "text2", ...]]
+        "ids": [["note#body#000", ...]],
+        "distances": [[0.1, ...]],
+        "metadatas": [[{...}, ...]],
+        "documents": [["text", ...]]
     }
     """
     if not results or not results.get("ids") or not results["ids"][0]:
@@ -173,41 +130,34 @@ def _parse_results(results: dict) -> list[dict]:
     documents = results.get("documents", [[""] * len(ids)])[0]
 
     output = []
-    for i, cid in enumerate(ids):
+    for i, chunk_id in enumerate(ids):
         meta = metadatas[i] if i < len(metadatas) else {}
-        # ChromaDB uses cosine distance; convert to similarity score (1 - distance)
         dist = distances[i] if i < len(distances) else 1.0
         score = 1.0 - dist
 
+        note_id = str(meta.get("note_id") or meta.get("content_id") or "")
+        content_id = meta.get("content_id") or note_id
         output.append({
-            "content_id": meta.get("content_id", _extract_content_id(cid)),
+            "chunk_id": str(meta.get("chunk_id") or chunk_id),
+            "note_id": note_id,
+            "content_id": content_id,
+            "dup_of": str(meta.get("dup_of") or ""),
+            "source_kind": str(meta.get("source_kind") or ""),
+            "ordinal": int(meta.get("ordinal") or 0),
             "score": max(score, 0.0),
             "title": meta.get("title", ""),
             "platform": meta.get("platform", ""),
             "platform_name": meta.get("platform_name", ""),
             "author_name": meta.get("author_name", ""),
-            "cover": meta.get("cover", ""),
+            "cover": meta.get("cover_url", ""),
             "original_url": meta.get("original_url", ""),
             "collected_at": meta.get("collected_at", ""),
             "tags": meta.get("tags", ""),
             "is_favorite": meta.get("is_favorite", True),
             "parsed": meta.get("parsed", False),
             "has_image": meta.get("has_image", False),
-            "vec_type": meta.get("vec_type", ""),
             "channel": "vector",
-            # 向量库的原始文本（main=正文, media=图片解析, comments=评论）
-            # _parse_results 之前丢弃了 document，导致 prompt 渲染只能从
-            # MySQL summary 取内容，media 向量的价目表/图片解析等丢失。
-            # 保留 document 供 _build_system_prompt 渲染时补充。
             "document": documents[i] if i < len(documents) else "",
         })
 
     return output
-
-
-def _extract_content_id(chroma_id: str) -> int:
-    """Extract content ID from chroma ID (content_123 -> 123)."""
-    try:
-        return int(chroma_id.replace("content_", ""))
-    except (ValueError, AttributeError):
-        return 0

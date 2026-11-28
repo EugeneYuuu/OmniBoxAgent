@@ -186,6 +186,13 @@ async def ask_stream(request: AskRequest, raw_request: Request):
         clarify_enabled = False
 
     # Build request input
+    from omnibox_agent.services.response_runtime import (
+        build_request_budget,
+        resolve_response_mode,
+    )
+    response_mode = resolve_response_mode(
+        request.response_mode, request.resume_context)
+
     request_input = {
         "query": request.query.strip(),
         "user_id": request.user_id,
@@ -195,6 +202,7 @@ async def ask_stream(request: AskRequest, raw_request: Request):
         "history": request.history or [],
         "clarify_enabled": clarify_enabled,
         "clarify_count": request.clarify_count if request.clarify_count is not None else 0,
+        "response_mode": response_mode.value,
     }
 
     # 把 clarify_session_id 注入下游（Agent 侧计数器以它为 key 维护 Stream 内计数权威）
@@ -248,6 +256,12 @@ async def ask_stream(request: AskRequest, raw_request: Request):
         session_id=request.session_id,
         trace_id=trace_id,
     )
+    ctx.artifacts["response_budget"] = build_request_budget(response_mode, cfg)
+    ctx.metrics["response_mode"] = response_mode.value
+    emit_trace("ask.response_mode", phase="ask", data={
+        "mode": response_mode.value,
+        "resumed": bool(request.resume_context),
+    })
 
     # 记忆初始化 / 事件总线装配 / 会话指代判定 / 复杂度判定 / 路由决策
     # （原串行执行于返回 StreamingResponse 之前）整体移入 event_generator：
@@ -281,6 +295,7 @@ async def ask_stream(request: AskRequest, raw_request: Request):
             yield json.dumps({"event": "meta", "data": {
                 "requestId": request_id,
                 "clarifySupported": clarify_enabled,
+                "responseMode": response_mode.value,
             }}, ensure_ascii=False) + "\n"
             # 首批 thinking：客户端立即看到思考反馈（豆包式，thinking.message
             # 由小程序直接展示）；后续管线 thinking(parsing) 等帧会接管文案。

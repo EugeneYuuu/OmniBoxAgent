@@ -8,7 +8,8 @@ v4.1 additions:
   - Flags dict (cross-step state propagation)
   - llm_call_count for cost tracking
 
-Note: no deadline clock — pipelines are not time-limited.
+Request budgets use a monotonic clock stored in ``artifacts["response_budget"]``;
+``_start_time`` itself remains an elapsed-time metric.
 """
 
 from __future__ import annotations
@@ -61,7 +62,8 @@ class AgentContext:
     # Phase 2: Map-Reduce sub-results, indexed by label
     sub_results: dict[str, AgentContext] = field(default_factory=dict)
 
-    # Pipeline start clock (for elapsed() metrics only — no deadline)
+    # Pipeline start clock for elapsed() metrics; deadlines live in the
+    # request-scoped response budget artifact.
     _start_time: float = field(default_factory=time.monotonic)
 
     # v4.1: Counters for gate fallback chain (ondemand parse, rewrite)

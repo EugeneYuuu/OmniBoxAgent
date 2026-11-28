@@ -19,6 +19,8 @@ dependencies = [
     "jieba>=0.42.1",
     "apscheduler>=3.10.0",
     "mcp>=1.2.0",
+    # S3 切分本体（§0：直接复用 feyninc/chonkie，不自写 splitter）
+    "chonkie>=1.7.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -34,3 +36,12 @@ dev = [
 [build-system]
 requires = ["setuptools>=75.0.0"]
 build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# 评测门禁分层（airweave 结构）：unit 纯规则零服务；integration 起服务。
+# tests/chunking 属 unit 层，禁止依赖 MySQL / Chroma / embedding API。
+markers = [
+    "integration: 需要 MySQL / Chroma / 外部 API 的用例",
+    "e2e: 走完整协议链路的用例",
+]

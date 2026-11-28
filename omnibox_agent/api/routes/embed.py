@@ -8,6 +8,7 @@ video enrichment).
 import logging
 
 from fastapi import APIRouter
+from fastapi.responses import JSONResponse
 
 from omnibox_agent.models.ask import (
     EmbedStatusResponse,
@@ -44,8 +45,11 @@ async def embed_status(user_id: str):
 async def embed_delete(request: EmbedDeleteRequest):
     """Delete vectors for specific content IDs."""
     try:
-        delete_vectors_for_content_ids(request.content_ids)
-        return {"ok": True, "deleted": len(request.content_ids)}
+        deleted = delete_vectors_for_content_ids(request.content_ids)
+        return {"ok": True, "deleted": deleted}
     except Exception as e:
         log.exception("Embed delete failed")
-        return {"ok": False, "reason": str(e)}
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "reason": str(e)},
+        )

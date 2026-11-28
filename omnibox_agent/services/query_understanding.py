@@ -412,7 +412,15 @@ def _extract_limit_count(query: str) -> int | None:
 def _detect_intent(query: str) -> Intent:
     """Detect query intent from patterns."""
     # Exist check
-    if re.search(r"有没有|是否存在|有过|收藏过", query):
+    if re.search(
+        r"有没有|是否存在|有过|收藏过|"
+        r"收藏(?:里|中|库)有[^，。！？]{1,24}(?:吗|么|嘛)|"
+        r"收藏(?:里|中|库)?有[^，。！？]{0,24}(?:内容|收藏|条目|东西|视频|笔记|帖子)"
+        r"[^，。！？]{0,6}(?:吗|么|嘛)|"
+        r"有(?:关于|和|与)?[^，。！？]{0,20}(?:内容|收藏|条目|东西|视频|笔记|帖子)"
+        r"[^，。！？]{0,6}(?:吗|么|嘛)",
+        query,
+    ):
         return Intent.EXIST_CHECK
     # Count
     if re.search(r"多少|几个|几条|统计|计数|一共有", query):

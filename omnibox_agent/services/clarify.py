@@ -27,23 +27,9 @@ from omnibox_agent.services.llm_service import _call_llm
 log = logging.getLogger(__name__)
 
 
-# ── 澄清会话计数器（Agent 侧权威） ──
-#
-# 计数语义：clarify_count = 本 Stream（同一 clarify_session_id 问答链路）
-# 已触发过的澄清次数。0 = 还没澄清过，3 = 已澄清 3 次 → 命中上限。
-#
-# 设计动机：
-#   旧实现把 clarify_count 的权威放在"后端每次请求透传字段"。若后端按
-#   user session 累计而非按 clarify_session，会出现跨 Stream 累计过快、
-#   新提问也被挡的问题。Agent 侧改为 per clarify_session_id 内部计数：
-#     • 有 clarify_session_id → 同一 Stream 共享计数，达上限才挡
-#     • 无 clarify_session_id → 单次新 Stream，计数恒为 0（不写入缓存，
-#       避免 dict 膨胀；只有真的抛出 ClarifySignal 时才会写入并分配计数）
-#
-# LRU + TTL + 硬上限，与 note_lock.py 风格一致。
 _MAX_SESSIONS = 10000
-_PRUNE_INTERVAL_S = 3600  # 1 小时尝试一次清理
-_DEFAULT_TTL_S = 24 * 3600  # 会话计数 24h 过期（足够覆盖长时间中断的澄清）
+_PRUNE_INTERVAL_S = 3600
+_DEFAULT_TTL_S = 24 * 3600
 
 _counter_lock = threading.Lock()
 _session_counts: "OrderedDict[str, tuple[int, float]]" = OrderedDict()
@@ -105,9 +91,6 @@ class ClarifySessionCounter:
         if not phase:
             phase = "qa"
         if not session_id:
-            # 无 session：只读路径，incr 返回"临时+1"但不持久化（下一次 get 仍为 0）。
-            # 该场景下整个 Stream 只发生一次 HTTP 请求，所以不会连续澄清，
-            # 返回一个递增后的假值方便审计。
             return {"total": 1, "phase_counts": {phase: 1}, "is_ephemeral": True}
         with _counter_lock:
             ClarifySessionCounter._maybe_prune()
@@ -236,7 +219,7 @@ class IntentClarifyCounter:
     线程安全；LRU 逐出 + 按 TTL 过期（与 ClarifySessionCounter 同构）。
     """
 
-    DEFAULT_TOTAL_CAP = 2          # 与 §6.3 降级上限对齐
+    DEFAULT_TOTAL_CAP = 2
     _MAX_SESSIONS = 10000
     _PRUNE_INTERVAL_S = 3600
     _DEFAULT_TTL_S = 24 * 3600
@@ -315,9 +298,6 @@ class IntentClarifyCounter:
             self._counts.popitem(last=False)
 
 
-# 模块级单例：意图识别澄清计数必须在进程内跨请求持久（同一 OrderedDict）。
-# IntentClarifyCounter 的 _counts 是实例属性，故此处持有一个全局实例供路由层
-# 共享；测试仍可自行 new 实例，互不影响。
 intent_clarify_counter = IntentClarifyCounter()
 
 
@@ -348,8 +328,6 @@ class ClarifyDecision:
         self.reason = reason
         self.fallback_answer = fallback_answer
         self.context = context or {}
-        # v3.1 增量 resume：选项 key → 恢复意图（canonical 见 _RESUME_INTENTS）。
-        # 仅 agent 内部使用（随澄清时入 _dag_resume_states 缓存），不进事件帧。
         self.option_intents = option_intents or {}
 
     def to_event_data(self) -> dict:
@@ -382,29 +360,17 @@ class ClarifySignal(Exception):
         self.context = context
 
 
-# ── v3.1 增量 resume（incremental DAG resume）──
-#
-# 背景：DAG 澄清 resume 原本全量重跑（plan/solve 全部重来）。reflect 强制澄清的
-# 答案大多只需局部动作（"直接用当前版本"只需合成、"以A为准"只需带裁决合成、
-# "我来补充要求"只需重做 poor 任务），全量重跑纯属浪费。
-#
-# 机制：澄清下发时把完整 plan/results（活对象，同进程引用）+ forced_signals +
-# option_intents 存入 agent 侧 token 缓存；token 内嵌澄清 context 随后端
-# resumeContext 回传，resume 时据此映射为增量 DAG 初始状态（合成 reflect_result
-# 复用 solve/synthesize 现有的 replan_actions/conflicts 通道）。
-# 快照里的 results 正文被截断（800字）不可还原，故必须 agent 侧另存完整版。
 
-# 选项恢复意图（canonical）：映射用户答案 → 增量 resume 动作
 _RESUME_INTENTS = {
-    "supplement",        # 补充要求 → 重做 poor 任务（regenerate + feedback）
-    "retry_differently", # 换角度重写 → 重做 poor 任务
-    "accept_current",    # 接受当前版本 → 直接合成
-    "prefer_first",      # 矛盾以第一处为准 → 直接合成（带裁决）
-    "prefer_second",     # 矛盾以第二处为准 → 直接合成（带裁决）
-    "keep_both",         # 两处保留并列标注 → 直接合成（带裁决）
+    "supplement",
+    "retry_differently",
+    "accept_current",
+    "prefer_first",
+    "prefer_second",
+    "keep_both",
 }
 
-_DAG_RESUME_TTL_S = 24 * 3600   # 与澄清计数同寿命（覆盖长时间中断的澄清-恢复）
+_DAG_RESUME_TTL_S = 24 * 3600
 _MAX_DAG_RESUME = 10000
 _dag_resume_states: "OrderedDict[str, dict]" = OrderedDict()
 _dag_resume_lock = threading.Lock()
@@ -429,7 +395,6 @@ def save_dag_resume_state(
     token = uuid.uuid4().hex[:20]
     now = _time.monotonic()
     with _dag_resume_lock:
-        # TTL + 容量清理（与计数器同策略）
         stale = [
             k for k, v in _dag_resume_states.items()
             if now - v.get("ts", now) > _DAG_RESUME_TTL_S
@@ -485,6 +450,10 @@ def build_incremental_resume(
     """
     if not entry or entry.get("phase") != "reflect":
         return None
+    from omnibox_agent.core.config import get_config
+
+    if not get_config().response_runtime.local_revision_enabled:
+        return None
     fs = entry.get("forced_signals") or {}
     if not fs:
         return None
@@ -492,7 +461,6 @@ def build_incremental_resume(
     conflicts = fs.get("conflicts") or []
     answer_text = (answer_text or "").strip()
 
-    # 意图解析：自由输入 → poor 类视作补充要求；纯矛盾类视作用户自定义裁决
     if (answer_type or "custom") == "custom" or not answer_key:
         if poor:
             intent = "supplement"
@@ -528,13 +496,13 @@ def build_incremental_resume(
                 query="", feedback=fb, mode="regenerate", strategy=1,
             )
         rr = ReflectResult()
-        rr.replan_actions = overrides  # solve_node 现有通道：删旧结果+带 feedback 重做
+        rr.replan_actions = overrides
         return {"skip_to": "solve", "plan_output": plan_output,
-                "results": results, "reflect_result": rr}
+                "results": results, "reflect_result": rr,
+                "revision_scope": "local_tasks"}
 
-    # 合成类意图：accept_current / prefer_* / keep_both / arbitrate_custom
     if intent in ("prefer_first", "prefer_second", "keep_both") and not conflicts:
-        return None  # 裁决类意图但无矛盾快照 → 语义不成立，回退全量
+        return None
     pairs = []
     for c in conflicts:
         secs = [str(s) for s in (c.get("sections") or [])]
@@ -549,15 +517,16 @@ def build_incremental_resume(
         elif intent == "arbitrate_custom":
             arb = (f"用户裁决：{answer_text}" if answer_text
                    else "用户已给出自定义裁决，请按素材自然调和。")
-        else:  # accept_current：接受现状，不显式暴露冲突
+        else:
             arb = "用户已确认接受当前版本，请按素材自然调和，不要在答案中显式讨论冲突。"
         pairs.append(ConflictPair(
             sections=secs, issue=str(c.get("issue") or ""), arbitrate=arb,
         ))
     rr = ReflectResult()
-    rr.conflicts = pairs  # synthesize_node 现有通道：冲突调和指令进合成 prompt
+    rr.conflicts = pairs
     return {"skip_to": "synthesize", "plan_output": plan_output,
-            "results": results, "reflect_result": rr}
+            "results": results, "reflect_result": rr,
+            "revision_scope": "synthesis_only"}
 
 
 def _jsonable(value: Any) -> Any:
@@ -609,8 +578,6 @@ def build_dag_clarify_context(
             if dataclasses.is_dataclass(t)
         ])
     if results:
-        # 子结果正文较大，快照仅截断保留，避免 clarify 事件 payload 过大
-        #（DAG resume 以澄清后的 augmented query 重跑，快照主要用于审计/续接上下文）
         snapshot = {}
         for tid, r in results.items():
             if not dataclasses.is_dataclass(r):
@@ -626,7 +593,6 @@ def build_dag_clarify_context(
     return ctx
 
 
-# ── 上下文快照 ──
 
 def build_clarify_context(
     retrieval: Any | None,
@@ -636,8 +602,13 @@ def build_clarify_context(
 ) -> dict:
     """构建 resume 所需的精简上下文快照（§5.3.5）。
 
-    simple QA：top_items + content_map 精简版（正文截断 500 字）
+    simple QA：top_items（**只留命中 chunk id，不存正文**）+ content_map 精简版
     complex/DAG：额外缓存 plan 状态与已完成子任务结果。
+
+    正文不落快照：`document` 由 parent 展开得到（可达 1400 token/条），15 条就
+    十几万字符。快照只存 `hit_chunk_ids`（展开时实际用到的块），resume 时按 id
+    从索引取回原文重渲染（`chunk_retrieval.render_documents_by_chunk_ids`），
+    这样续接上下文与首轮逐字一致，且索引更新后不会悄悄换掉证据。
 
     序列化后内联进后端 draft 的 retrievedContextJson；体量小时无需额外 Store。
     """
@@ -646,9 +617,13 @@ def build_clarify_context(
     if retrieval is not None:
         for item in getattr(retrieval, "fused_items", []) or []:
             try:
-                top_items.append(item)
+                it = dict(item)
             except Exception:
                 continue
+            it.pop("document", None)
+            it.pop("media_text", None)
+            it.pop("main_text", None)
+            top_items.append(it)
         cm = getattr(retrieval, "content_map", {}) or {}
         for cid, detail in cm.items():
             d = dict(detail or {})
@@ -660,9 +635,6 @@ def build_clarify_context(
     qu = {}
     if qu_result is not None:
         try:
-            # 完整 QU 快照（三阶段方案 §8.3）：resume 重建 QU 需要全部检索
-            # 相关字段，旧版只存 5 字段会丢失 platform/时间窗/条数等过滤条件。
-            # embedding_query 不入快照——重建时按清洗规则再生。
             qu = _jsonable({
                 "intent": getattr(qu_result, "intent", None),
                 "resolved_query": getattr(qu_result, "resolved_query", "") or "",
@@ -693,20 +665,9 @@ def build_clarify_context(
     return ctx
 
 
-# ── 前置过滤（rule-based，零 LLM 成本，§4.2） ──
 
-# 会话内指代（conversation-referential）查询：答案在对话历史里，不在收藏库检索的
-# 歧义维度上。如「上面说的什么」「最近一次回答的内容」「你刚才说的」「总结一下
-# 我们刚才聊的」——这类问题指向会话自身的上一轮内容，澄清没有意义，前置过滤
-# 直接跳过 judge（§4.2 零 LLM 成本）。R6 新增。
-#
-# 两级指代：
-#   • 强指代（上面/刚才/最近一次/你X/我们的对话…）：窗口内出现内容词或提问词即可；
-#   • 弱指代（上次/上回/之前）：必须出现会话动词（说/讲/回答…），避免把
-#     「上次去的那家店叫什么」这类指向收藏/行程实体的查询误判为会话指代。
 _CONVERSATION_REFERRAL_RE = re.compile(
     r"(?:"
-    # 强指代 + 内容词/提问词（窗口 15 字内）
     r"(?:上面|上边|以上|前面|刚才|刚刚|最近一次|上一次|上一条|上一轮|上一段|上一句|"
     r"刚才那条|上面那条|你上面|你刚才|你说的|你说了|你说|你讲的|你讲了|你回答的|"
     r"你回复的|你的回答|你的回复|你总结的|你概括的|你提到的|你提及的|我们刚才|我们之前|我们的对话|"
@@ -716,12 +677,10 @@ _CONVERSATION_REFERRAL_RE = re.compile(
     r"怎么|聊|讨论|重复|复述|提到|提及|那个|这个)"
     r")"
     r"|(?:"
-    # 弱指代（上次/上回/之前）：必须紧跟会话动词
     r"(?:上次|上回|之前)"
     r".{0,15}?"
     r"(?:说|讲|回答|回复|内容|总结|概括|摘要|意思|聊|讨论|重复|复述|提到|提及)"
     r")"
-    # 纯会话指代短语（无指代词也成立）
     r"|(?:再说一遍|再说一次|重新说|重新回答|重复一遍|重复一下|复述一遍|复述一下|"
     r"继续说下去|接着说|继续刚才|继续说说)"
 )
@@ -777,7 +736,6 @@ def _should_skip_judge(
     return None
 
 
-# ── LLM 判定 ──
 
 
 async def _judge_need_fast(query: str, phase: str, supplement: str = "") -> bool | None:
@@ -890,15 +848,11 @@ async def judge_need_clarification(
         log.info("Clarify judge skipped: %s (query=%r, phase=%s)", skip, query[:30], phase)
         return None
 
-    # 两步走 · 第一步：小模型快速判定（性能优化）。need=false 直接短路，
-    # 省掉大模型完整判定（实测 ~13s）；fast=None（小模型不可用/失败）回退大模型。
     fast = await _judge_need_fast(query, phase, supplement)
     if fast is False:
         log.info("Clarify fast-judge: no clarify needed (small model, query=%r)", query[:30])
         return None
 
-    # 只对"晚·检索后"主路径做 LLM 判定：把检索到的内容摘要喂给判定器，
-    # 判断是否答案依赖未指定的维度/参数/范围。
     context_brief = _retrieval_brief(retrieval)
 
     system = (
@@ -971,12 +925,10 @@ async def judge_need_clarification(
         importance = "low"
 
     fallback = parsed.get("fallbackAnswer") or ""
-    # medium 场景必须在正文首行追加假设标注（§4.3.6）
     if importance == "medium" and fallback:
         recommended_label = next((o["label"] for o in options if o["key"] == recommended), recommended)
         fallback = f"> ⚠️ 假设：{recommended_label}。如需调整请重新描述。\n\n{fallback}"
 
-    # 若 importance 为 low/medium 但无 fallbackAnswer，按后端校验规则升级为 high
     if importance in ("low", "medium") and not fallback:
         importance = "high"
 
@@ -1050,10 +1002,6 @@ async def judge_dag_clarification(
 
     forced = forced_signals is not None
 
-    # 两步走 · 第一步：小模型快速判定（性能优化）。非强制模式先让 4B 小模型
-    # 判 need（约 1-2s），need=false 直接短路，省掉大模型完整判定（实测 ~13s）；
-    # fast=None（小模型不可用/失败）回退大模型，行为与旧版一致。
-    # forced 模式规则已确定必须澄清（replan 多轮仍 poor/conflicts），跳过预判。
     if not forced:
         fast = await _judge_need_fast(query, phase, supplement)
         if fast is False:
@@ -1062,8 +1010,6 @@ async def judge_dag_clarification(
             return None
 
     if forced:
-        # v3 强制澄清：规则已判定必须澄清（replan 多轮仍 poor/conflicts），
-        # LLM 不判断 need（仅 resume 且补充已解决问题时允许否决），只负责措辞
         problem_brief = _build_forced_problem_brief(forced_signals)
         system = (
             "你是 用户收藏内容知识库智能助手 复杂任务的澄清判定器。用户基于自己的私人收藏库提出一个较复杂的问题，"
@@ -1171,7 +1117,6 @@ async def judge_dag_clarification(
         )
     except Exception as e:
         if forced:
-            # 强制模式：措辞失败不丢失强制语义，降级为规则模板澄清
             log.warning("Forced clarify judge LLM failed, fallback to template: %s", e)
             return _build_forced_template_decision(forced_signals)
         log.warning("DAG clarify judge LLM failed, fallback to no clarify: %s", e)
@@ -1188,16 +1133,10 @@ async def judge_dag_clarification(
     confidence = float(parsed.get("confidence", 0.0) or 0.0)
     if forced:
         if not need:
-            # v3.2 否决权收紧：仅当上次澄清就是 reflect 强制澄清（同一问题问过、
-            # 用户答过、仍失败）时才允许 supplement 否决，防对同一问题反复追问。
-            # plan 阶段的偏好型答案（如"综合以上因素"）对 poor/conflicts 无修复
-            # 作用，无权否决质量类强制澄清——否则多轮失败后被静默带伤合成。
             if supplement and veto_allowed:
                 log.info("Forced clarify vetoed by judge: supplement resolves problems")
                 return None
-            # 无补充（或否决权不适用）时 LLM 误判 need=false 不采纳，走模板保住强制语义
             return _build_forced_template_decision(forced_signals)
-        # 强制模式跳过 confidence 门控（confidence 仅作审计字段）
     elif not need or confidence < cfg.confidence_threshold:
         return None
 
@@ -1223,7 +1162,6 @@ async def judge_dag_clarification(
     if importance in ("low", "medium") and not fallback:
         importance = "high"
 
-    # v3.1：强制模式解析 optionIntents（key 需在选项内、值需 canonical，非法项丢弃）
     option_intents: dict = {}
     if forced:
         raw_oi = parsed.get("optionIntents")
@@ -1248,7 +1186,6 @@ async def judge_dag_clarification(
     )
 
 
-# ── Reflect 强制澄清（v3）辅助 ──
 
 def _build_forced_problem_brief(fs: dict) -> str:
     """把 reflect 强制澄清信号转成给 LLM 的问题清单（含用户可读的转述要求）。
@@ -1355,8 +1292,6 @@ def _build_forced_template_decision(fs: dict) -> ClarifyDecision:
         else:
             topic_phrase = f"「{'」「'.join(unique_topics[:3])}」等{len(unique_topics)}部分"
 
-        # 选项描述里嵌入主题名，让"补什么/换什么角度/当前结果"落到具体内容上。
-        # 单主题用具体主题名；多主题用"第一个主题名 + 等这些内容"，保持单复数一致。
         if not unique_topics:
             ref_phrase = "这部分"
             unit = "这部分"
@@ -1415,7 +1350,6 @@ def _build_forced_template_decision(fs: dict) -> ClarifyDecision:
     )
 
 
-# ── 辅助 ──
 
 def _history_brief(history: list, max_rounds: int = 3, max_chars: int = 600) -> str:
     """v2（R5）：把最近几轮对话压缩成简短摘要，喂给澄清判定器。
@@ -1490,7 +1424,6 @@ def _parse_judge(raw: str) -> dict | None:
     if not raw:
         return None
     text = raw.strip()
-    # 去掉可能的 ```json ... ``` 包裹
     if text.startswith("```"):
         text = text.split("```", 2)[1] if "```" in text[3:] else text
         if text.startswith("json"):
@@ -1499,7 +1432,6 @@ def _parse_judge(raw: str) -> dict | None:
         data = json.loads(text)
         return data if isinstance(data, dict) else None
     except json.JSONDecodeError:
-        # 尝试提取首个 { ... } 块
         start = text.find("{")
         end = text.rfind("}")
         if start != -1 and end > start:

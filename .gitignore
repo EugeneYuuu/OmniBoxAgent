@@ -15,6 +15,7 @@ docs/
 scripts/
 tests/
 skills/
+reports/
 
 # ---------- 隐私 / 敏感配置文件 ----------
 # 含真实 token（如 MODELSCOPE_TOKEN），勿提交；

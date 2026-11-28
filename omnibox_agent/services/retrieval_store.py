@@ -5,6 +5,7 @@ still used by the pipeline live here.
 """
 
 import logging
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -82,19 +83,100 @@ def get_content_by_ids(content_ids: list[int], account_ids: list[str]) -> list[d
         session.close()
 
 
+@dataclass(frozen=True)
+class CountQueryResult:
+    ok: bool
+    total: int = 0
+    platform_dist: dict[str, int] = field(default_factory=dict)
+    error: str = ""
+
+
+def count_with_filters_checked(
+    account_ids: list[str],
+    time_start: datetime | None = None,
+    time_end: datetime | None = None,
+    platform: str | None = None,
+    favorite_only: bool = True,
+    keywords: list[str] | None = None,
+) -> CountQueryResult:
+    if not account_ids:
+        return CountQueryResult(ok=False, error="account_ids is empty")
+
+    conditions = ["c.account_id IN :aids"]
+    params: dict[str, Any] = {"aids": tuple(account_ids)}
+    if time_start:
+        conditions.append("c.collected_at >= :ts")
+        params["ts"] = time_start
+    if time_end:
+        conditions.append("c.collected_at <= :te")
+        params["te"] = time_end
+    if platform:
+        conditions.append("c.platform = :plat")
+        params["plat"] = platform
+
+    terms = [str(k).strip() for k in (keywords or []) if str(k).strip()]
+    if terms:
+        conditions.append(
+            "(MATCH(c.title, c.summary) AGAINST (:kw IN NATURAL LANGUAGE MODE) "
+            "OR EXISTS ("
+            "SELECT 1 FROM content_tags ct "
+            "WHERE ct.content_item_id = c.id AND ct.tag_name IN :kws"
+            "))"
+        )
+        params["kw"] = " ".join(terms)
+        params["kws"] = tuple(terms)
+
+    where_clause = " AND ".join(conditions)
+    sql = (
+        "SELECT COALESCE(c.platform_name, c.platform, 'unknown') AS platform_name, "
+        "COUNT(DISTINCT c.id) AS item_count "
+        "FROM content_items c "
+        f"WHERE {where_clause} "
+        "GROUP BY COALESCE(c.platform_name, c.platform, 'unknown')"
+    )
+
+    try:
+        session = get_session()
+        try:
+            rows = session.execute(text(sql), params).fetchall()
+        finally:
+            session.close()
+    except Exception as e:
+        log.warning("Exact count query failed: %r", e)
+        return CountQueryResult(ok=False, error=str(e))
+
+    platform_dist: dict[str, int] = {}
+    for row in rows:
+        name = str(row[0] or "unknown")
+        count = int(row[1] or 0)
+        if count > 0:
+            platform_dist[name] = platform_dist.get(name, 0) + count
+    return CountQueryResult(
+        ok=True,
+        total=sum(platform_dist.values()),
+        platform_dist=platform_dist,
+    )
+
+
 def count_with_filters(
     account_ids: list[str],
     time_start: datetime | None = None,
     time_end: datetime | None = None,
     platform: str | None = None,
     favorite_only: bool = True,
+    keywords: list[str] | None = None,
 ) -> int:
-    """Plain filtered COUNT of the user's content — NO keywords, NO FULLTEXT,
-    NO LIKE. Used for COUNT-intent queries so "how many" stays accurate and
-    consistent with the vector recall instead of keyword-gated at 0.
+    """Count user content with optional structured and semantic filters.
+
+    A full-text/index failure must surface to the caller. Falling back to an
+    unfiltered count would turn a service failure into a plausible-looking
+    but incorrect total.
     """
-    session = get_session()
+    if not account_ids:
+        return 0
+    session = None
     try:
+        session = get_session()
         conditions = ["c.account_id IN :aids"]
         params: dict[str, Any] = {"aids": tuple(account_ids)}
 
@@ -107,6 +189,17 @@ def count_with_filters(
         if platform:
             conditions.append("c.platform = :plat")
             params["plat"] = platform
+        terms = [str(k).strip() for k in (keywords or []) if str(k).strip()]
+        if terms:
+            conditions.append(
+                "(MATCH(c.title, c.summary) AGAINST (:kw IN NATURAL LANGUAGE MODE) "
+                "OR EXISTS ("
+                "SELECT 1 FROM content_tags ct "
+                "WHERE ct.content_item_id = c.id AND ct.tag_name IN :kws"
+                "))"
+            )
+            params["kw"] = " ".join(terms)
+            params["kws"] = tuple(terms)
 
         where_clause = " AND ".join(conditions)
         sql = f"SELECT COUNT(DISTINCT c.id) FROM content_items c WHERE {where_clause}"
@@ -114,46 +207,10 @@ def count_with_filters(
         return result.scalar() or 0
     except Exception as e:
         log.warning("Count query failed: %r", e)
-        return 0
+        raise RuntimeError(f"count unavailable: {e}") from e
     finally:
-        session.close()
-
-
-def get_comments_for_content_ids(content_ids: list[int]) -> dict[int, list[str]]:
-    """Fetch flattened comment text for multiple content items.
-
-    Used by the DAG creative solver to enrich per-item context so the
-    sub-agent LLM can pull supplementary information (location, price,
-    tips) from comments when the main summary lacks it.
-
-    Returns:
-        Dict of content_item_id -> list of comment text strings (each
-        truncated to 300 chars, sorted by create_time ascending).
-    """
-    if not content_ids:
-        return {}
-    session = get_session()
-    try:
-        result = session.execute(
-            text("""
-                SELECT content_item_id, content
-                FROM content_comments
-                WHERE content_item_id IN :cids
-                ORDER BY content_item_id, create_time ASC
-            """),
-            {"cids": tuple(content_ids)},
-        )
-        comments: dict[int, list[str]] = {}
-        for row in result.fetchall():
-            cid = row[0]
-            # 用 comment_text 而非 text：避免遮蔽上方 sqlalchemy.text()，
-            # 否则 text("""SQL""") 在此函数内被当作局部变量 → UnboundLocalError
-            comment_text = (row[1] or "").strip()
-            if comment_text:
-                comments.setdefault(cid, []).append(comment_text[:300])
-        return comments
-    finally:
-        session.close()
+        if session is not None:
+            session.close()
 
 
 def get_all_content_for_user(account_ids: list[str], favorite_only: bool = True) -> list[dict]:
@@ -171,5 +228,50 @@ def get_all_content_for_user(account_ids: list[str], favorite_only: bool = True)
         """
         result = session.execute(text(sql), params)
         return [dict(row._mapping) for row in result.fetchall()]
+    finally:
+        session.close()
+
+
+def list_content_by_filters(
+    account_ids: list[str],
+    *,
+    time_start: datetime | None = None,
+    time_end: datetime | None = None,
+    platform: str | None = None,
+    limit: int | None = None,
+) -> list[dict]:
+    """Exact, tenant-scoped filtered listing without lexical matching."""
+    if not account_ids:
+        return []
+    from omnibox_agent.services.time_filter import sql_time_bound
+
+    conditions = ["c.account_id IN :aids"]
+    params: dict[str, Any] = {"aids": tuple(account_ids)}
+    start = sql_time_bound(time_start)
+    end = sql_time_bound(time_end)
+    if start is not None:
+        conditions.append("c.collected_at >= :ts")
+        params["ts"] = start
+    if end is not None:
+        conditions.append("c.collected_at <= :te")
+        params["te"] = end
+    if platform:
+        conditions.append("c.platform = :plat")
+        params["plat"] = platform
+    sql = (
+        "SELECT c.id AS content_id, c.title, c.summary, c.platform, "
+        "c.platform_name, c.author_name, c.cover, c.original_url, "
+        "c.collected_at, c.updated_at "
+        "FROM content_items c "
+        f"WHERE {' AND '.join(conditions)} "
+        "ORDER BY c.collected_at DESC, c.id DESC"
+    )
+    if limit and int(limit) > 0:
+        sql += " LIMIT :limit"
+        params["limit"] = int(limit)
+    session = get_session()
+    try:
+        rows = session.execute(text(sql), params).fetchall()
+        return [dict(row._mapping) for row in rows]
     finally:
         session.close()

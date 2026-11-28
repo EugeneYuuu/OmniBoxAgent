@@ -23,6 +23,34 @@ from omnibox_agent.services.llm_service import generate
 
 log = logging.getLogger(__name__)
 
+_MAX_PLAN_TASKS = 5
+_ALLOWED_TASK_TYPES = {"section", "retrieval_variant"}
+
+
+def _plan_structure_error(tasks: list[SubTask]) -> str:
+    if not tasks:
+        return "empty plan tasks"
+    if len(tasks) > _MAX_PLAN_TASKS:
+        return f"too many tasks: {len(tasks)} > {_MAX_PLAN_TASKS}"
+
+    ids = [str(t.id or "").strip() for t in tasks]
+    if any(not task_id for task_id in ids):
+        return "task id is empty"
+    if len(set(ids)) != len(ids):
+        return "duplicate task id"
+
+    invalid_types = sorted({str(t.type) for t in tasks if t.type not in _ALLOWED_TASK_TYPES})
+    if invalid_types:
+        return f"unsupported task type: {','.join(invalid_types)}"
+
+    sections = [t for t in tasks if t.type == "section"]
+    variants = [t for t in tasks if t.type == "retrieval_variant"]
+    if not sections:
+        return "no section task"
+    if len(sections) == 1 and not variants:
+        return "single section without retrieval variant"
+    return ""
+
 
 # ── Task Type Router (§9.1) ─────────────────────────────────────────────
 
@@ -44,6 +72,10 @@ def route_task(query: str, plan_output: PlanOutput | None, ctx: Any = None) -> s
 
     # Layer 2: Plan validity
     if plan_output is None or not plan_output.valid or not plan_output.tasks:
+        return "qa"
+    structure_error = _plan_structure_error(plan_output.tasks)
+    if structure_error:
+        log.warning("Planner: invalid plan structure — %s", structure_error)
         return "qa"
 
     # Whitelist check
@@ -305,7 +337,9 @@ def _build_planner_prompt(ignored_history: bool = False) -> str:
         '- constraints: 内容约束(可选)。必须是 "{\"要点\": \"描述\"}" 形式的 JSON 对象，'
         '禁止写成 "{\"纯中文文案\"}"（缺少 key 和冒号会破坏 JSON，导致整个规划失败）\n'
         '- requires: 依赖的其他子任务produces键(数组)\n'
-        '- produces: 本任务产出的共享状态键(数组)\n\n'
+        '- produces: 本任务产出的共享状态键(数组)\n'
+        '- evidence_objectives: 本任务要补齐的证据目标(1-3个字符串数组)；'
+        '每个目标必须说明需要从素材中确认的事实、对比项或缺口\n\n'
         "规则:\n"
         "0. 【主题补全·最高优先】先结合会话历史（system 中的 <session_history>）判断"
         "当前查询是否省略了主题：只有当历史里正围绕某个具体主题展开、且当前查询只给出"
@@ -338,7 +372,8 @@ def _build_planner_prompt(ignored_history: bool = False) -> str:
         "会召不到任何内容；而 query 保持全集、constraints 表达子类时，检索能召回全集的"
         "近邻内容，由生成 LLM 按 constraints 判断\"无精确子类时给最接近的内容\"。\n\n"
         "只输出JSON数组,不要其他文字。格式:\n"
-        '[{"id":"a","type":"section","query":"...","filters":{},"constraints":{},"requires":[],"produces":[]}]'
+        '[{"id":"a","type":"section","query":"...","filters":{},"constraints":{},'
+        '"requires":[],"produces":[],"evidence_objectives":["需确认价格与适用场景"]}]'
     )
     if ignored_history:
         base += (
@@ -419,6 +454,11 @@ def _parse_plan(raw: str, original_query: str,
                 constraints=td.get("constraints", {}) or {},
                 requires=list(td.get("requires", []) or []),
                 produces=list(td.get("produces", []) or []),
+                evidence_objectives=[
+                    str(x).strip()
+                    for x in (td.get("evidence_objectives") or [])
+                    if str(x).strip()
+                ],
             )
             if task.id and task.query:
                 tasks.append(task)
@@ -440,11 +480,19 @@ def _parse_plan(raw: str, original_query: str,
     for _t in tasks:
         if _t.type == "section":
             _t.requires = []
+            if not _t.evidence_objectives:
+                _t.evidence_objectives = [_t.query]
 
     # Programmatic guard: ensure at least one task has a broad query
     # that preserves the original query's core keywords.
     tasks = _ensure_broad_search_task(tasks, original_query,
                                       anchored_topic=anchored_topic)
+    structure_error = _plan_structure_error(tasks)
+    if structure_error:
+        log.warning("Planner: rejected plan — %s", structure_error)
+        emit_trace("creative.plan.parse_failed", phase="creative", level="warn",
+                    data={"reason": structure_error})
+        return PlanOutput(valid=False, error=structure_error)
 
     log.info("Planner: %d tasks — %s", len(tasks),
              [(t.id, t.type) for t in tasks])
@@ -481,7 +529,9 @@ def _ensure_broad_search_task(
     # 否则 core 会含补充片段，导致子任务干净 query（如"上海旅游攻略"）因不含
     # 补充内容而被误判为 subset 重写成雷同 query，最终所有 section 检索词
     # 变成同一批内容，与各自维度不匹配 → 子任务 LLM 诚实写 empty-apology。
-    _clean_query = re.split(r"[【\[［]", original_query, 1)[0].strip() or original_query
+    _clean_query = re.split(
+        r"[【\[［]", original_query, maxsplit=1
+    )[0].strip() or original_query
     # Strip common Chinese verbs/particles to extract core keywords
     core = re.sub(
         r'^(做一个|做份|做个|做一份|做一份|帮我|请|帮我规划|帮我整理|帮我总结|'
@@ -567,6 +617,7 @@ def _ensure_broad_search_task(
             constraints={},
             requires=[],
             produces=[],
+            evidence_objectives=[core],
         )
         tasks.append(broad_task)
         log.info(

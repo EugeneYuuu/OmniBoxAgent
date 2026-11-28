@@ -1,5 +1,6 @@
 """v4.1 §9.3: Creative Solve — wave-based scheduler with cascade failure
-and dependency degradation (no time-based deadlines — not time-limited).
+and dependency degradation. Research shares a monotonic request budget and
+stops before the Writer reserve.
 
 Core components:
   - sub_agent_solve: One sub-task execution (retrieve → budget fit → generate → write produces)
@@ -24,8 +25,9 @@ from typing import Any
 from omnibox_agent.core.config import get_config
 from omnibox_agent.models.note import SubTask, SubResult, SubTaskOverride
 from omnibox_agent.services.llm_service import stream_chat
-from omnibox_agent.services.filter_utils import max_pool_by_note_id
 from omnibox_agent.services.creative_planner import parse_produces_block
+from omnibox_agent.services.evidence import parse_evidence_block
+from omnibox_agent.services.response_runtime import ensure_request_budget
 
 log = logging.getLogger(__name__)
 
@@ -100,6 +102,19 @@ async def sub_agent_solve(
     feedback = override.feedback if override else ""
 
     cfg = get_config()
+    runtime_budget = ensure_request_budget(ctx, cfg)
+    runtime_budget.begin_research()
+    if not runtime_budget.research_allowed():
+        return SubResult(
+            sub_task_id=task.id,
+            section_text="",
+            confidence="low",
+            coverage_status="empty",
+            sources=[],
+            dep_snapshot=dep_snapshot,
+            degraded_reason="research_budget_exhausted",
+            gaps=list(task.evidence_objectives or [task.query]),
+        )
 
     # 1. Retrieve (main + media vectors)
     #    Re-Plan 复用：override 未改 query（regenerate / stale rerun）时直接
@@ -125,7 +140,7 @@ async def sub_agent_solve(
 
     # 2. fit_budget 收口现由 _retrieve_for_subtask 内 finalize_retrieval 唯一执行
     #    （注入 creative 参数：creative_context_token_budget + top_k_complete=15 +
-    #    est_keys=真实注入文本 + est_max_chars=1800，防 298 源超发）。
+    #    est_keys=document→summary→title，按实际注入的展开正文估算，防源超发）。
     #    retrieval.fused_items 即收口后 relevant，不再二次 fit。
     if reuse_retrieval is None:
         relevant = retrieval.fused_items if retrieval else []
@@ -153,6 +168,7 @@ async def sub_agent_solve(
             coverage_status="empty",
             sources=[],
             dep_snapshot=dep_snapshot,
+            gaps=list(task.evidence_objectives or [task.query]),
         )
 
     # Build generation prompt
@@ -199,13 +215,17 @@ async def sub_agent_solve(
                 **_solve_thinking_kwargs(cfg),
             ):
                 full_text += token
-        await asyncio.wait_for(_collect(), timeout=150 if reach_tools else 90)
+        generation_timeout = runtime_budget.research_timeout(
+            150 if reach_tools else 90)
+        if generation_timeout <= 0:
+            raise asyncio.TimeoutError("research budget exhausted")
+        await asyncio.wait_for(_collect(), timeout=generation_timeout)
     except asyncio.TimeoutError:
         timed_out = True
         if not full_text and partial_buf:
             full_text = "".join(partial_buf)   # 工具循环超时：保留进行中轮次的部分文本
         log.warning("sub_agent_solve[%s]: generation timed out (%ss), partial chars=%d",
-                    task.id, 150 if reach_tools else 90, len(full_text))
+                    task.id, generation_timeout, len(full_text))
     except Exception as e:
         gen_error = e
         log.warning("sub_agent_solve[%s]: generation failed: %r", task.id, e)
@@ -220,6 +240,8 @@ async def sub_agent_solve(
             coverage_status=coverage,
             sources=[str(d.get("content_id", "")) for d in relevant],
             dep_snapshot=dep_snapshot,
+            degraded_reason="execution_error",
+            gaps=list(task.evidence_objectives or [task.query]),
         )
     if timed_out and not full_text:
         # 超时且零输出：显式标记失败（不是静默 sufficient），让 reflect 正确识别
@@ -232,6 +254,7 @@ async def sub_agent_solve(
             coverage_status="empty",
             degraded_reason="generation_timeout",
             sources=[], dep_snapshot=dep_snapshot,
+            gaps=list(task.evidence_objectives or [task.query]),
         )
 
     # 6. Parse produces block（先不写 shared_state——empty-apology 判定前置）
@@ -240,6 +263,7 @@ async def sub_agent_solve(
     #    When the task re-runs with a new query, it writes new produce values.
     #    Downstream tasks detect the stale dep and re-run automatically.
     section_text, produces_data = parse_produces_block(full_text, task.produces)
+    section_text, evidence, gaps = parse_evidence_block(section_text, task, relevant)
     # 超时截断可能留下未闭合的 [PRODUCES] 标记，清理残渣（闭合块已被 parse 移除）
     if "[PRODUCES]" in section_text:
         section_text = section_text.split("[PRODUCES]")[0].rstrip()
@@ -266,6 +290,7 @@ async def sub_agent_solve(
                 coverage_status="empty",
                 sources=[],
                 dep_snapshot=dep_snapshot,
+                gaps=gaps,
             )
     except Exception as e:
         log.debug("sub_agent_solve[%s]: empty-apology check skipped: %r", task.id, e)
@@ -290,6 +315,9 @@ async def sub_agent_solve(
         coverage_status=coverage,
         sources=[str(d.get("content_id", "")) for d in relevant],
         dep_snapshot=dep_snapshot,
+        partial=bool(timed_out or gen_error is not None),
+        evidence=evidence,
+        gaps=gaps,
     )
 
 
@@ -565,13 +593,23 @@ async def run_variant_group(
     try:
         mains = [it for it in items if not it.get("is_comment_match")]
         comments = [it for it in items if it.get("is_comment_match")]
-        if mains and cfg.retrieval.rerank_enabled and cfg.retrieval.rerank_api_key:
+        from omnibox_agent.services.ask_orchestrator import rerank_skip_reason
+        q = (base_qu.embedding_query
+             or base_qu.resolved_query or main_query or "")
+        skip_reason = rerank_skip_reason(
+            mains,
+            q,
+            cfg.retrieval,
+            intent=base_qu.intent,
+            time_listing=bool(base_qu.recency or base_qu.time_range_start
+                              or base_qu.time_range_end),
+            want_classify=bool(getattr(base_qu, "want_classify", False)),
+        )
+        if not skip_reason:
             from omnibox_agent.services.rerank_service import rerank
             from omnibox_agent.services.ask_orchestrator import (
                 filter_by_combo_cutoff)
             from omnibox_agent.services.quality_gate import combo_score
-            q = (base_qu.embedding_query
-                 or base_qu.resolved_query or main_query or "")
             ordered = rerank(q, mains, top_n=len(mains))
             # 组合分定序（用户决策 2026-09-07）：背景池与主路径同口径。
             ordered.sort(key=combo_score, reverse=True)
@@ -627,6 +665,8 @@ async def solve_phase(
     """
     cfg = get_config()
     rerun_cap = cfg.creative.rerun_cap
+    runtime_budget = ensure_request_budget(ctx, cfg)
+    runtime_budget.begin_research()
 
     variants = [t for t in plan_tasks if t.type == "retrieval_variant"]
     sections = [t for t in plan_tasks if t.type == "section"]
@@ -645,14 +685,30 @@ async def solve_phase(
     overrides = replan_overrides or {}
 
     while True:
-        # No deadline check — pipelines are not time-limited.
-
         # ① Find tasks that need to run
         todo = [
             t for t in sections
             if _needs_run(t, results, shared_state, stale_reruns, rerun_cap)
         ]
         if not todo:
+            break
+
+        # Stop research before the writer reserve. Completed/partial results
+        # remain in the pool; unfinished tasks become explicit failures.
+        if not runtime_budget.research_allowed():
+            for t in todo:
+                if t.id in results:
+                    continue
+                results[t.id] = SubResult(
+                    sub_task_id=t.id,
+                    section_text="",
+                    confidence="low",
+                    coverage_status="empty",
+                    degraded_reason="research_budget_exhausted",
+                    gaps=list(t.evidence_objectives or [t.query]),
+                )
+            ctx.metrics["creative_stopped_by"] = "research_budget"
+            log.warning("solve_phase: research budget exhausted, writer reserve preserved")
             break
 
         # ③ Check readiness (dependencies satisfied)
@@ -707,7 +763,8 @@ async def solve_phase(
 
         # wave 内并发上限 3：防止多任务同时打 LLM 触发 429 限流，
         # 以及 2G 内存下多任务并行检索/构造 prompt 的资源峰值
-        _wave_sem = asyncio.Semaphore(3)
+        max_parallel = max(1, int(cfg.response_runtime.max_parallel_sections))
+        _wave_sem = asyncio.Semaphore(max_parallel)
 
         async def _run_limited(t: SubTask) -> SubResult:
             async with _wave_sem:
@@ -737,6 +794,8 @@ async def solve_phase(
             else:
                 was_stale = t.id in results
                 results[t.id] = result
+                if result.degraded_reason == "research_budget_exhausted":
+                    ctx.metrics["creative_stopped_by"] = "research_budget"
                 if was_stale:
                     stale_reruns[t.id] += 1
                     log.info("solve_phase: task %s stale rerun #%d", t.id, stale_reruns[t.id])
@@ -860,7 +919,50 @@ def _dag_subtask_round_cap(ctx: Any, loop_cfg: Any) -> int:
     return _pool
 
 
-async def _retrieve_for_subtask(task: SubTask, query: str, ctx: Any):
+async def _retrieve_for_subtask(
+    task: SubTask,
+    query: str,
+    ctx: Any,
+):
+    """Cross-task cached retrieval wrapper.
+
+    The cache is scoped by canonical query + tenant/account/filter/schema, so
+    identical plan or variant queries execute one retrieval only.
+    """
+    from omnibox_agent.services.response_runtime import retrieval_cache_key
+
+    cfg = get_config()
+    cache_key = retrieval_cache_key(
+        query,
+        user_id=(ctx.input or {}).get("user_id", ""),
+        account_ids=(ctx.input or {}).get("account_ids", []) or [],
+        filters=task.filters or {},
+        schema=cfg.response_runtime.retrieval_cache_schema,
+    )
+    cache = ctx.artifacts.setdefault("creative_query_retrieval_cache", {})
+    cached = cache.get(cache_key)
+    if cached is not None:
+        ctx.metrics["creative_retrieval_cache_hits"] = (
+            int(ctx.metrics.get("creative_retrieval_cache_hits", 0)) + 1
+        )
+        return cached
+
+    lock = ctx.artifacts.setdefault("creative_retrieval_locks", {}).setdefault(
+        cache_key, asyncio.Lock(),
+    )
+    async with lock:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            ctx.metrics["creative_retrieval_cache_hits"] = (
+                int(ctx.metrics.get("creative_retrieval_cache_hits", 0)) + 1
+            )
+            return cached
+        retrieval = await _retrieve_for_subtask_uncached(task, query, ctx)
+        cache[cache_key] = retrieval
+        return retrieval
+
+
+async def _retrieve_for_subtask_uncached(task: SubTask, query: str, ctx: Any):
     """三段式检索（组件化规格 §3.3）：粗召回 → 检索循环（多轮补检）→ finalize 收口。
 
     粗召回经 retrieve_candidates（无详情/精排/预算）；正文空时**确定性**先发一次
@@ -913,9 +1015,10 @@ async def _retrieve_for_subtask(task: SubTask, query: str, ctx: Any):
     except Exception as e:
         log.warning("retrieve_for_subtask[%s]: candidate recall failed: %s", task.id, e)
         return RetrievalOutput()
+    filtered_listing = bool((pool.recall_meta or {}).get("filtered_listing"))
 
     # 2) 评论确定性前置：正文空 → 代码直发 comment_search（不经决策，防 no_gain 短路）
-    if not initial:
+    if not initial and not filtered_listing:
         try:
             _tb = ensure_request_tool_budget(ctx.artifacts)
             _comment_qu = (qu.model_copy(update={"platform": task.filters.get("platform")})
@@ -934,31 +1037,38 @@ async def _retrieve_for_subtask(task: SubTask, query: str, ctx: Any):
     # 3) 检索循环（门对 DAG 恒真：最小 QU 无 COUNT/时间列举，补检与否由决策 stop 决定）
     loop_state = new_loop_state(
         qu, initial,
-        max_additional_searches=_dag_subtask_round_cap(ctx, loop_cfg),
+        max_additional_searches=(
+            0 if filtered_listing else
+            ensure_request_budget(ctx, cfg).clamp_additional_searches(
+                _dag_subtask_round_cap(ctx, loop_cfg))
+        ),
         initial_total_count=int((pool.recall_meta or {}).get("total_count", 0) or 0),
     )
     loop_state.tool_budget = ensure_request_tool_budget(ctx.artifacts)
-    try:
-        await run_retrieval_loop(
-            loop_state,
-            account_ids=account_ids,
-            request_input=dict(ctx.input or {}),
-            retrieval_cfg=retrieval_cfg,
-            loop_cfg=loop_cfg,
-            decision_system=DAG_DECISION_SYSTEM,
-            phase="creative",
-            decision_ctx_builder=build_dag_decision_context,
-            round_budget=_dag_round_budget(ctx),
-        )
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:  # noqa: BLE001 —— 循环 fail-open（对齐 QA fail-open）
-        log.warning("retrieve_for_subtask[%s]: retrieval loop failed (fail-open): %s",
-                    task.id, e)
+    if filtered_listing:
+        loop_state.stopped_by = "filtered_listing"
+    else:
+        try:
+            await run_retrieval_loop(
+                loop_state,
+                account_ids=account_ids,
+                request_input=dict(ctx.input or {}),
+                retrieval_cfg=retrieval_cfg,
+                loop_cfg=loop_cfg,
+                decision_system=DAG_DECISION_SYSTEM,
+                phase="creative",
+                decision_ctx_builder=build_dag_decision_context,
+                round_budget=_dag_round_budget(ctx),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 —— 循环 fail-open（对齐 QA fail-open）
+            log.warning("retrieve_for_subtask[%s]: retrieval loop failed (fail-open): %s",
+                        task.id, e)
 
     # 4) 收口：finalize（去重 → 重排 → 截断 → 一次详情 → 一次 fit_budget）
     #    fit_budget 注入 creative 参数（预算 12000 + top_k_complete=15 +
-    #    est_keys=真实注入文本 + est_max_chars=1800），与旧 solve 内联对齐。
+    #    est_keys=document→summary→title）：按实际注入的展开正文估算。
     try:
         effective = await run_blocking(
             finalize_retrieval,
@@ -967,9 +1077,7 @@ async def _retrieve_for_subtask(task: SubTask, query: str, ctx: Any):
             user_id=user_id,
             fit_budget_field="creative_context_token_budget",
             top_k_complete=15,
-            est_keys=("document", "media_text", "main_text",
-                      "summary", "content", "title"),
-            est_max_chars=1800,
+            est_keys=("document", "summary", "title"),
         )
     except Exception as e:
         log.warning("retrieve_for_subtask[%s]: finalize failed (fallback merged): %s",
@@ -1033,20 +1141,16 @@ def _build_section_prompt(
         # 评论补充命中：正文未直接匹配查询，仅评论区提及 — 标注可信度
         match_note = "（评论补充命中：正文未直接匹配，评论为唯一依据）" if d.get("is_comment_match") else ""
 
-        # 正文 + media 详情：document 是 main 向量文本（title + 平台正文），
-        # media_text / main_text 是图片/视频解析（字段随 vec_type 漂移）。三者
-        # 任一非空即拼入，不做 vec_type 判断；summary 字段此前因 content_id
-        # 类型不匹配（str vs int）恒为空，故此处直接取 document，不再依赖 summary。
-        parts = []
-        for k in ("document", "media_text", "main_text"):
-            v = str(d.get(k) or "").strip()
-            if v and v != title and v not in parts:
-                parts.append(v)
-        body = "\n".join(parts) or str(d.get("summary") or d.get("content") or "").strip()
+        # 正文 = chunk 索引的 parent 展开文本（`document`）：已按命中块 ± 相邻块
+        # 拼接、去 overlap、插省略标记，并受 chunk_context_max_tokens 约束。
+        # 不再二次截断 body[:1800]，也不再拼 media_text / main_text（图片解析
+        # 作为 media chunk 已在展开文本里）。summary 仅在正文缺失时兜底。
+        body = str(d.get("document") or "").strip() \
+            or str(d.get("summary") or d.get("content") or "").strip()
 
         item_text = (
             f"[{i+1}] 标题: {title}{match_note}\n"
-            f"内容: {body[:1800]}\n"
+            f"内容: {body}\n"
         )
         item_text += f"content_id: {cid}"
 
@@ -1070,6 +1174,17 @@ def _build_section_prompt(
     feedback_str = (
         f"\n\n内部调整指令（仅供你调整内容方向，不要向用户复述本条指令本身）: {feedback}"
         if feedback else ""
+    )
+    objectives = "\n".join(
+        f"- {objective}" for objective in (task.evidence_objectives or [task.query])
+    )
+    evidence_str = (
+        "\n\n证据目标（逐项从素材中找依据；找不到就写入 gaps）:\n"
+        f"{objectives}\n"
+        "正文结束后输出以下结构化块（不要向用户展示）:\n"
+        '[EVIDENCE]{"evidence":[{"content_id":"123","claim":"可核验结论",'
+        '"quote":"素材原文","source":"content://123","source_kind":"collection",'
+        '"confidence":"normal","gap":""}],"gaps":[]}[/EVIDENCE]'
     )
 
     # produces block instruction
@@ -1114,7 +1229,7 @@ def _build_section_prompt(
         f"方面，尽量全面呈现\n"
         f"4. 标记为『评论补充命中』的条目仅凭评论区命中，正文可能未直接涉及该主题；"
         f"引用时须以正文/摘要为准，评论信息只能作为辅助线索，不得当作条目正文内容描述\n"
-        f"5. 内容连贯，言之有物{produces_str}\n"
+        f"5. 内容连贯，言之有物{evidence_str}{produces_str}\n"
         f"6. **超链接规则（重要）**：当你在回答中提到具体的收藏条目时，必须使用 Markdown 超链接格式：\n"
         f"   `[条目标题](content://条目的content_id)`\n"
         f"   例如：`[收藏条目标题](content://123)` — 用户点击即可跳转到该条目详情页\n"

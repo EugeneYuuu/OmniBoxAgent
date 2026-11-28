@@ -29,10 +29,18 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
 
 from omnibox_agent.core.config import get_config
+from omnibox_agent.core.llm_failure import classify_llm_failure
 from omnibox_agent.core.llm_types import (
     LLMEvent,
     LLMEventType,
     ThinkingLevel,
+)
+from omnibox_agent.services.llm_failover import (
+    TRIPPING_CODES,
+    last_failure,
+    note_failure,
+    note_success,
+    primary_down,
 )
 from omnibox_agent.services.llm_transport import (
     ModelEndpoint,
@@ -120,8 +128,7 @@ def _incr_llm() -> None:
 
 # ── 内部：端点解析 / 事件流 → 边界语义 ─────────────────────────────────
 
-def _resolve_endpoint(ai_config: dict | None) -> ModelEndpoint:
-    """统一端点：ai_config（平台级覆盖）优先，缺省回退平台统一配置。"""
+def _primary_endpoint(ai_config: dict | None) -> ModelEndpoint:
     cfg = get_config()
     endpoint = endpoint_from_config(
         ai_config,
@@ -133,6 +140,56 @@ def _resolve_endpoint(ai_config: dict | None) -> ModelEndpoint:
     if not endpoint.api_key:
         raise RuntimeError("平台未配置统一 LLM API Key，无法完成任务")
     return endpoint
+
+
+def _fallback_endpoint() -> ModelEndpoint | None:
+    """备用端点；未配置返回 None（回落关闭）。"""
+    fb = get_config().fallback_llm
+    if not fb.configured:
+        return None
+    return ModelEndpoint(base_url=fb.base_url, model=fb.model,
+                         api_key=fb.api_key)
+
+
+def _user_supplied(ai_config: dict | None) -> bool:
+    """调用方钉住了端点（自带 key 或指定 model/baseUrl）→ 平台不接管。
+
+    两个理由：用户自带 key 时换供应商会记到别人的账上；意图 L2 / 技能
+    选择器指定的小模型是**语义要求**（要快、要便宜），换成备用大模型
+    比失败更糟。
+    """
+    cfg = ai_config or {}
+    return bool(cfg.get("apiKey") or cfg.get("modelName") or cfg.get("baseUrl"))
+
+
+def _resolve_endpoint(ai_config: dict | None) -> ModelEndpoint:
+    """统一端点：ai_config（平台级覆盖）优先，缺省回退平台统一配置。
+
+    主端点处于熔断期（见 services.llm_failover）且已配置备用端点时直接
+    给出备用端点——这类故障（欠费/鉴权/端点下线）不会自愈，重试无用。
+    """
+    endpoint = _primary_endpoint(ai_config)
+    if _user_supplied(ai_config):
+        return endpoint
+    if primary_down():
+        fb = _fallback_endpoint()
+        if fb is not None:
+            prev = last_failure()
+            log.warning("LLM primary down (%s); routing to fallback %s",
+                        prev.code if prev else "unknown", fb.model)
+            return fb
+    return endpoint
+
+
+def _endpoint_chain(ai_config: dict | None) -> list[ModelEndpoint]:
+    """按优先级排列的候选端点：主端点 → 备用端点（未配置/自带则仅一项）。"""
+    first = _resolve_endpoint(ai_config)
+    if _user_supplied(ai_config):
+        return [first]
+    fb = _fallback_endpoint()
+    if fb is None or (fb.base_url == first.base_url and fb.model == first.model):
+        return [first]
+    return [first, fb]
 
 
 def _options(
@@ -151,6 +208,68 @@ def _options(
         response_format=response_format,
         tools=tools, tool_choice=tool_choice if tools else None,
     )
+
+
+def _is_primary(endpoint: ModelEndpoint) -> bool:
+    """端点是否就是配置里的主端点（决定是否解除熔断）。"""
+    cfg = get_config().default_llm
+    return (endpoint.base_url == cfg.base_url and endpoint.model == cfg.model)
+
+
+def _note_outcome(endpoint: ModelEndpoint, exc: BaseException | None):
+    """统一收口：成功则（仅主端点）解除熔断，失败则记录并可能熔断。
+
+    备用端点成功**不能**解除熔断——否则下次调用又撞回坏掉的主端点，
+    变成每请求多打一次必失败的上游。
+
+    非主端点（备用 / 钉住的 L2 小模型）既不熔断也不解锁：L2 模型挂掉
+    不该让平台主端点被判定为不可用。
+    """
+    if not _is_primary(endpoint):
+        return classify_llm_failure(exc) if exc is not None else None
+    if exc is None:
+        note_success()
+        return None
+    return note_failure(exc, provider=endpoint.base_url,
+                        cooldown_s=get_config().fallback_llm.cooldown_s)
+
+
+async def _drive_with_failover(
+    ai_config: dict | None,
+    messages: list[dict],
+    options: StreamOptions,
+    *,
+    reasoning_cb: ReasoningCallback | None = None,
+) -> tuple[str, str, list[dict]]:
+    """_drive + 端点回落（契约同 stream_chat）。
+
+    思考帧已推过就不再回落：重跑会让同一段思考在用户侧出现两次。
+    """
+    pushed_thinking = False
+
+    async def _cb(delta: str) -> None:
+        nonlocal pushed_thinking
+        pushed_thinking = True
+        assert reasoning_cb is not None
+        await _notify(reasoning_cb, delta)
+
+    chain = _endpoint_chain(ai_config)
+    for idx, endpoint in enumerate(chain):
+        last = idx + 1 == len(chain)
+        try:
+            _incr_llm()
+            out = await _drive(endpoint, messages, options,
+                               reasoning_cb=_cb if reasoning_cb else None)
+            _note_outcome(endpoint, None)
+            return out
+        except Exception as e:
+            failure = _note_outcome(endpoint, e)
+            if last or pushed_thinking:
+                raise
+            log.warning("LLM call failed on %s [%s: %s]; failing over to %s",
+                        endpoint.model, failure.code, failure.detail,
+                        chain[idx + 1].model)
+    raise RuntimeError("LLM endpoint chain exhausted")   # pragma: no cover
 
 
 async def _drive(
@@ -205,12 +324,10 @@ async def generate(
     reasoning_cb: ReasoningCallback | None = None,
 ) -> str:
     """General-purpose LLM generation（content 自聚合）。"""
-    endpoint = _resolve_endpoint(ai_config)
     options = _options(temperature, max_tokens, no_thinking,
                        thinking_budget, response_format)
-    _incr_llm()
-    text, _reasoning, _tc = await _drive(
-        endpoint, messages, options, reasoning_cb=reasoning_cb)
+    text, _reasoning, _tc = await _drive_with_failover(
+        ai_config, messages, options, reasoning_cb=reasoning_cb)
     return text
 
 
@@ -224,18 +341,40 @@ async def stream_chat(
     thinking_budget: int | None = None,
     reasoning_cb: ReasoningCallback | None = None,
 ) -> AsyncIterator[str]:
-    """Stream LLM tokens（text_delta 逐段 yield；thinking 增量推 reasoning_cb）。"""
-    endpoint = _resolve_endpoint(ai_config)
+    """Stream LLM tokens（text_delta 逐段 yield；thinking 增量推 reasoning_cb）。
+
+    端点回落（见 _endpoint_chain）：主端点确定性失败（欠费/鉴权/端点下线）
+    且**尚未向用户推过任何 token** 时，切备用端点重跑一次——用户看不到
+    中间失败；已推出 token 则上抛（重跑会重复输出），交上层 fail-open。
+    """
     options = _options(temperature, max_tokens, no_thinking, thinking_budget)
-    _incr_llm()
-    async for ev in stream_completion(endpoint, messages, options):
-        if ev.type is LLMEventType.TEXT_DELTA:
-            yield ev.delta
-        elif ev.type is LLMEventType.THINKING_DELTA and reasoning_cb is not None:
-            await _notify(reasoning_cb, ev.delta)
-        elif ev.type is LLMEventType.ERROR:
-            assert ev.error is not None
-            raise ev.error
+    pushed = False
+    chain = _endpoint_chain(ai_config)
+    for idx, endpoint in enumerate(chain):
+        last = idx + 1 == len(chain)
+        try:
+            _incr_llm()
+            async for ev in stream_completion(endpoint, messages, options):
+                if ev.type is LLMEventType.TEXT_DELTA:
+                    pushed = True
+                    yield ev.delta
+                elif (ev.type is LLMEventType.THINKING_DELTA
+                      and reasoning_cb is not None):
+                    await _notify(reasoning_cb, ev.delta)
+                elif ev.type is LLMEventType.ERROR:
+                    assert ev.error is not None
+                    raise ev.error
+            _note_outcome(endpoint, None)
+            return
+        except Exception as e:
+            failure = _note_outcome(endpoint, e)
+            if last or pushed:
+                log.error("LLM stream failed [%s]: %s", failure.code,
+                          failure.detail)
+                raise
+            log.warning("LLM stream failed on %s [%s: %s]; failing over to %s",
+                        endpoint.model, failure.code, failure.detail,
+                        chain[idx + 1].model)
 
 
 async def call_with_tools(
@@ -268,6 +407,7 @@ async def call_with_tools(
     _incr_llm()
     try:
         text, _r, tool_calls = await _drive(endpoint, messages, options)
+        _note_outcome(endpoint, None)
         return LLMReply(text=text, tool_calls=tool_calls)
     except Exception as e:
         status = getattr(e, "status_code", None)
@@ -278,8 +418,10 @@ async def call_with_tools(
             _incr_llm()
             plain = _options(temperature, max_tokens, no_thinking)
             text, _r, _tc = await _drive(endpoint, messages, plain)
+            _note_outcome(endpoint, None)
             return LLMReply(text=text)
-        log.error("LLM call failed: %r", e)
+        failure = _note_outcome(endpoint, e)
+        log.error("LLM call failed [%s]: %s", failure.code, failure.detail)
         return LLMReply(text="")
 
 
@@ -317,13 +459,17 @@ async def stream_chat_with_tools(
       流中断等瞬态错误按 default_llm.transient_max_retries（默认 2）指数
       退避重试；配额/鉴权/参数类确定性错误立即失败。红线同上一条：
       已向用户推过任何正文/思考即不重试（重试会重复输出），直接上抛。
+    - 端点回落：主端点确定性失败（欠费/鉴权/端点下线/不可用）且尚未向
+      用户推过任何内容时，用备用端点重跑整个工具回合（含瞬时重试与
+      400/422 去 tools 降级）。备用端点须同样支持 tools；已配置即视为
+      该前提成立（智谱 GLM 4.6 已实测支持强制 tool_choice）。
     """
-    endpoint = _resolve_endpoint(ai_config)
+    chain = _endpoint_chain(ai_config)
 
     text_parts: list[str] = []
     tool_calls: list[dict] = []
-    pushed_any = False          # 正文已推用户（不可重试红线）
-    reasoning_pushed = False    # 思考已推用户（同样不可重试）
+    pushed_any = False          # 正文已推用户（不可重试/回落红线）
+    reasoning_pushed = False    # 思考已推用户（同样不可重试/回落）
 
     async def _consume(options: StreamOptions, collect_tools: bool) -> None:
         nonlocal pushed_any, reasoning_pushed
@@ -370,21 +516,41 @@ async def stream_chat_with_tools(
 
     options = _options(temperature, max_tokens, no_thinking,
                        thinking_budget, tools=tools)
-    _incr_llm()
-    try:
-        await _consume_with_retry(options, collect_tools=True)
-    except Exception as e:
-        status = getattr(e, "status_code", None)
-        if status in (400, 422) and tools and not pushed_any:
-            log.warning("LLM rejected tools in stream (status=%s), "
-                        "retrying without tools", status)
-            _incr_llm()
-            await _consume_with_retry(
-                _options(temperature, max_tokens, no_thinking, thinking_budget),
-                collect_tools=False)
-            return LLMReply(text="".join(text_parts))
-        raise
-    return LLMReply(text="".join(text_parts), tool_calls=tool_calls)
+    for idx, endpoint in enumerate(chain):
+        # 每次回落都从干净状态起跑：闭包读的是变量 cell，重绑后照样生效。
+        text_parts.clear()
+        tool_calls.clear()
+        pushed_any = False
+        reasoning_pushed = False
+        _incr_llm()
+        try:
+            await _consume_with_retry(options, collect_tools=True)
+        except Exception as e:
+            status = getattr(e, "status_code", None)
+            if status in (400, 422) and tools and not pushed_any:
+                log.warning("LLM rejected tools in stream (status=%s), "
+                            "retrying without tools", status)
+                _incr_llm()
+                await _consume_with_retry(
+                    _options(temperature, max_tokens, no_thinking, thinking_budget),
+                    collect_tools=False)
+                _note_outcome(endpoint, None)
+                return LLMReply(text="".join(text_parts))
+            failure = _note_outcome(endpoint, e)
+            can_fail_over = (
+                idx + 1 < len(chain) and not pushed_any
+                and not reasoning_pushed
+                and failure is not None
+                and failure.code in TRIPPING_CODES)
+            if not can_fail_over:
+                raise
+            log.warning("LLM stream failed on %s [%s: %s]; failing over to %s",
+                        endpoint.model, failure.code, failure.detail,
+                        chain[idx + 1].model)
+            continue
+        _note_outcome(endpoint, None)
+        return LLMReply(text="".join(text_parts), tool_calls=tool_calls)
+    raise RuntimeError("LLM endpoint chain exhausted")   # pragma: no cover
 
 
 async def _call_llm(
@@ -398,17 +564,15 @@ async def _call_llm(
     reasoning_cb: ReasoningCallback | None = None,
 ) -> str:
     """Low-level LLM call（memory/compaction/clarify/QU 直接依赖）。"""
-    endpoint = _resolve_endpoint(ai_config)
     options = _options(temperature, max_tokens, no_thinking,
                        response_format=response_format)
-    _incr_llm()
-    content, reasoning, _tc = await _drive(
-        endpoint, messages, options, reasoning_cb=reasoning_cb)
+    content, reasoning, _tc = await _drive_with_failover(
+        ai_config, messages, options, reasoning_cb=reasoning_cb)
     if not content.strip():
         # 仅思考无正文 → 返回空串 + warning（调用方按空输出处理）
         log.warning(
-            "LLM returned empty content (model=%s, base_url=%s, "
+            "LLM returned empty content (base_url=%s, "
             "reasoning_content_chars=%d) — treat as empty output",
-            endpoint.model, endpoint.base_url, len(reasoning),
+            get_config().default_llm.base_url, len(reasoning),
         )
     return content

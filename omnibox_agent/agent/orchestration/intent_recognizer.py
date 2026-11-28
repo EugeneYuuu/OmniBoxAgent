@@ -242,19 +242,26 @@ _ANAPHORA_RE = re.compile(
 )
 
 
-def _rule_l1_decide(query: str, slots: QueryUnderstandingResult) -> tuple[IntentRoute | None, bool]:
+def _rule_l1_decide(query: str, slots: QueryUnderstandingResult,
+                    history: list[dict] | None = None) -> tuple[IntentRoute | None, bool]:
     """L1 确定性判定（§4.1）。
 
     返回 (确定性路由, 疑似指代)：
-      - (route, False)：命中高频确定信号（count/exist/list 固定话术），
-        直接路由 ask，丢弃 L2（零 LLM 调用）。
+      - (route, False)：命中高频确定信号（count/exist/list 固定话术）且
+        **模型侧看不到任何近期上下文** → 直接路由 ask，丢弃 L2（零 LLM 调用）。
       - (None, True)：命中显式指代 / 省略主语 / 编号指代 → 标记疑似指代，
         必须等 L2 出 resolved_query 才能路由（不自行消解）。
-      - (None, False)：无确定信号、非指代 → 交给 L2 判定（高置信走 L2，
-        低置信再下放 L3）。
+      - (None, False)：无确定信号、非指代；或有确定信号但存在近期上下文
+        （可能省略主题）→ 交给 L2 判定（高置信走 L2，低置信再下放 L3）。
 
-    ⚠️ 疑似指代检查优先于通用列表判定：避免「那家店」(3 字→GENERAL_LIST 误判)
-        被当成确定性列表而漏掉指代消解。
+    ⚠️ 两处保守设计：
+      1) 疑似指代检查优先于通用列表判定：避免「那家店」(3 字→GENERAL_LIST 误判)
+         被当成确定性列表而漏掉指代消解。
+      2) 确定性意图的短路**仅在模型侧看不到任何近期上下文时生效**（首轮，
+         或历史全超 12h 窗口）。有近期上下文时一律放弃短路——省略主题的
+         query（「有哪些推荐的」「有几条」）不含任何指代词，正则拦不住，
+         一旦短路就永远走不到 L2 / L3 的消解（实测 badcase：先问「我收藏的
+         AI 内容有哪些」再问「有几条」→ 数的是全库而非 AI 主题）。
     """
     q = (query or "").strip()
     # 1) 疑似指代优先：短 query + 含指代词 → 交给 L2 消解
@@ -262,8 +269,33 @@ def _rule_l1_decide(query: str, slots: QueryUnderstandingResult) -> tuple[Intent
         return None, True
     # 2) 确定性意图：count / exist_check / general_list（规则已抽准）→ 直接 ask
     if slots.intent in (Intent.COUNT, Intent.EXIST_CHECK, Intent.GENERAL_LIST):
+        # 仅在模型侧看不到近期上下文时才短路。有上下文就可能省略主题，
+        # 而省略主题不含指代词、正则拦不住，短路即永久丢失消解机会。
+        if _has_recent_context(history):
+            return None, False
         return IntentRoute.ASK, False
     return None, False
+
+
+def _has_recent_context(history: list | None) -> bool:
+    """模型侧（L2/L3）能否看到近期上下文——决定 L1 敢不敢短路。
+
+    优先按 12h 时间窗精确判断，与 L2/L3 的上下文可见性口径一致
+    （同一个 _filter_recent_history）。
+
+    ⚠️ 退化分支：历史条目缺 ts 时时间窗判不了，退化为「有历史即视为有
+    上下文」——保守放弃短路。原因：session_store.merge_history 补进来的
+    前端注入条目只有 role/content/kind/meta、不带 ts（:582-584），而
+    _filter_recent_history 会静默丢弃无 ts 条目。若此处也跟着判空，fresh
+    session 回退到注入 history 的场景（memory_manager.py:326-330）会永远
+    短路，本次修复完全失效。宁可多跑一次 L2，也不能让省略主题的 query
+    永久丢失消解机会。
+    """
+    if not history:
+        return False
+    if _filter_recent_history(history):
+        return True
+    return not any(isinstance(m, dict) and m.get("ts") for m in history)
 
 
 # ── L2 小模型（系统 key，只出路由 + 三正交维度 + resolved_query） ─────────────
@@ -353,6 +385,13 @@ _L2_SYSTEM_PROMPT = """你是 用户收藏内容知识库智能助手 的路由�
 - 禁止保留「第几点」「那个」等指代原文；编号必须消解成主题词。
 - needs_resolution=false 时 resolved_query 为空字符串。
 
+【主题延续（省略主语 / 省略主题）】
+- 最近对话已确立主题、而当前问题省略了它（如先问「我收藏的 AI 内容有哪些」再问「有几条」「有哪些推荐的」「再说说」），
+  即使 query 不含「这个/那个/第几点」等指代词，也必须判 needs_resolution=true。
+- 此时 resolved_query 必须**补回被省略的历史主题**（如「有几条」→「AI 相关收藏 有几条」），
+  禁止只保留当前维度词而丢掉历史主题。
+- 最近对话为空（无上文）时不存在省略，按字面判定，不要臆造主题。
+
 【置信度校准——必须按可观测信号给分，禁止一律填 0.95】
 confidence 表示「你有多大把握这条 route 判对」，必须随信号强弱浮动，不得恒为 0.95：
   · 0.90~0.99（高把握）：单意图且信号明确——
@@ -366,6 +405,8 @@ confidence 表示「你有多大把握这条 route 判对」，必须随信号�
   - 「我收藏了多少条美食」 → route=ask, confidence=0.96（信号明确）
   - 「上面说的那家店在哪」 → route=ask, needs_resolution=true, confidence=0.70（指代未消解）
   - 「刚才你总结的第一点什么意思」 → route=conversation, needs_resolution=true, confidence=0.72（指代未消解）
+  - 上文谈过 AI 收藏，「有几条」 → route=ask, needs_resolution=true, resolved_query="AI 相关收藏 有几条", confidence=0.72（省略主题，非指代词）
+  - 上文谈过 AI 收藏，「有哪些推荐的」 → route=ask, needs_resolution=true, resolved_query="AI 相关收藏推荐", confidence=0.72（主题延续）
   - 「把我的收藏按主题归类一下」 → route=ask, confidence=0.92（归类=归纳呈现已有收藏，非生成新文档）
   - 「帮我总结收藏里静安咖啡馆的信息」 → route=ask, confidence=0.92（仅归纳呈现已有收藏，非多步综合）
   - 「帮我从收藏里挑一家本周末去的咖啡馆」 → route=dag, confidence=0.68（挑一家可 ask 可 dag，模糊）
@@ -382,16 +423,20 @@ def _build_l2_messages(query: str, history: list[dict]) -> list[dict]:
 
     msgs = [{"role": "system", "content": system}]
 
+    # 最近对话上下文（限 12h、约 2000 字，对齐 L3 _build_l3_messages 与
+    # parse_query 行为）。原为 1200/每条 150：4B 小模型上下文理解本就弱于
+    # 大模型，再少给 40% 素材会在长回答场景下截断被指代的那条（模型看不到
+    # 残缺却仍可能给高 conf，从而逃过下放 L3），故与 L3 拉齐。
     recent = _filter_recent_history(history) if history else []
     if recent:
         ctx_parts = []
         total = 0
         for m in reversed(recent):
             c = (m.get("content") or "")
-            if len(c) > 150:
-                c = c[:150]
+            if len(c) > 200:
+                c = c[:200]
             line = f"[{m.get('role', 'user')}]: {c}"
-            if total + len(line) > 1200:
+            if total + len(line) > 2000:
                 break
             ctx_parts.insert(0, line)
             total += len(line)
@@ -776,7 +821,8 @@ def _parse_l3_data(data: dict, query: str) -> UnifiedIntentResult:
     # 确定性后置覆盖（对齐 parse_query 行为，防 LLM 漏填时间窗 / 误判 recency）：
     # 1) 查询含显式时间表达 → 一律以规则精确换算的窗口为准。
     from omnibox_agent.services.query_understanding import (
-        _parse_time_window, _detect_recency, _is_analysis_query,
+        _parse_time_window, _detect_recency, _is_analysis_query, _detect_intent,
+        Intent,
     )
     rs, re_ = _parse_time_window(query)
     if rs is not None or re_ is not None:
@@ -786,6 +832,13 @@ def _parse_l3_data(data: dict, query: str) -> UnifiedIntentResult:
     # 2) 分析/聚合类查询不应被当作 recency（除非含显式 recency 关键词）。
     if not _detect_recency(query) and _is_analysis_query(query):
         slots.recency = False
+    # 3) 显式数量/存在/列举信号优先于 L3 的自由分类，避免
+    #    「收藏里有关于咖啡的内容吗」被模型输出成 search_and_summarize。
+    rule_intent = _detect_intent(query)
+    if rule_intent in (Intent.COUNT, Intent.EXIST_CHECK, Intent.GENERAL_LIST):
+        slots.intent = rule_intent
+        if rule_intent in (Intent.COUNT, Intent.EXIST_CHECK):
+            slots.explicit_limit = True
 
     confidence = float(data.get("confidence", 0.0) or 0.0)
     if not (0.0 <= confidence <= 1.0):
@@ -981,9 +1034,10 @@ async def recognize_intent(
     # L1 同步槽位基线（高置信路径 / 兜底）+ L2 异步并行启动
     l2_task = asyncio.ensure_future(_call_l2(q, history or []))
     l1_slots = _rule_parse_slots(q)
-    l1_route, l1_anaphora = _rule_l1_decide(q, l1_slots)
+    l1_route, l1_anaphora = _rule_l1_decide(q, l1_slots, history or [])
 
-    # L1 确定性命中（count/exist/list 固定话术，且非指代）→ 直接路由，丢弃 L2
+    # L1 确定性命中（count/exist/list 固定话术，非指代，且无近期上下文）
+    # → 直接路由，丢弃 L2。有近期上下文时 _rule_l1_decide 已放弃短路。
     if l1_route is not None and not l1_anaphora:
         l2_task.cancel()
         try:

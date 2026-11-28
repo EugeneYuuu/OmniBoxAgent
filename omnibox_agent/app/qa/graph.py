@@ -26,8 +26,10 @@ from omnibox_agent.app.qa.steps import (
 )
 from omnibox_agent.agent.context import AgentContext, RetrievalOutput
 from omnibox_agent.agent.events import emit as emit_event
+from omnibox_agent.agent.events import emit_trace
 from omnibox_agent.agent.loop import ExecutorBusyError, PipelineAborted
 from omnibox_agent.core.config import Config, get_config
+from omnibox_agent.core.llm_failure import classify_llm_failure
 import json
 
 from omnibox_agent.services.clarify import (
@@ -250,8 +252,17 @@ async def act_node(state: GraphState) -> GraphState:
         # 合并澄清路径中断：上抛给 stream_qa_pipeline handler 转 clarify 帧
         raise
     except Exception as e:
-        log.error("Stream pipeline LLM streaming failed: %s", e)
+        # 分类留证：上层只能看到 llm_stream_error 布尔位，真实原因（402 余额
+        # / 401 鉴权 / 410 端点下线）必须就地抓取——生产事故里曾因此只能
+        # 靠手工复现才发现是账户欠费。
+        failure = classify_llm_failure(e, provider=cfg.default_llm.base_url)
+        log.error("Stream pipeline LLM streaming failed [%s]: %s",
+                  failure.code, failure.detail or e)
         ctx.flags["llm_stream_error"] = True
+        ctx.flags["llm_stream_error_info"] = failure.to_flags()
+        emit_trace("llm.failed", phase="qa", level="error",
+                   message="ActStep LLM 流式生成失败",
+                   data={"code": failure.code, "detail": failure.detail})
         await emit_event("node_done", phase="qa", node="ActStep",
                          ok=False, level="error")
     return state
@@ -585,6 +596,7 @@ async def _maybe_clarify_qa(state: GraphState) -> None:
     retrieval = ctx.artifacts.get("retrieval", RetrievalOutput())
     qu_result = ctx.artifacts.get("perception")
     decision.context = build_clarify_context(retrieval=retrieval, qu_result=qu_result)
+    decision.context["response_mode"] = request_input.get("response_mode", "standard")
     # §5.5：技能命中快照并入澄清 context，供 resume 时恢复注入
     skills = ctx.artifacts.get("skills")
     if skills is not None and getattr(skills, "to_snapshot", None):
@@ -754,6 +766,7 @@ async def _build_clarify_signal(decision, ctx, request_input, cfg) -> "ClarifySi
     retrieval = ctx.artifacts.get("retrieval", RetrievalOutput())
     qu_result = ctx.artifacts.get("perception")
     decision.context = build_clarify_context(retrieval=retrieval, qu_result=qu_result)
+    decision.context["response_mode"] = request_input.get("response_mode", "standard")
     skills = ctx.artifacts.get("skills")
     if skills is not None and getattr(skills, "to_snapshot", None):
         decision.context["skills"] = skills.to_snapshot()

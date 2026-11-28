@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
+from omnibox_agent.chunking.tokenizer import count_tokens
 from omnibox_agent.core.config import get_config
 from omnibox_agent.models.query import Intent, QueryUnderstandingResult
 
@@ -50,42 +51,43 @@ def _request_id(request_input: dict | None) -> str:
     return ""
 
 
-# ── 数据契约（§5.1） ────────────────────────────────────────────────────
 
 
 @dataclass
 class RetrievalLoopRound:
     index: int
-    # initial | search | tool | stop | no_gain | invalid | failed | deadline
-    # | cancelled | budget（P2：整批拒绝/预算耗尽）
     action: str
     query: str | None = None
     added_content_ids: list = field(default_factory=list)
     elapsed_ms: int = 0
     error: str | None = None
+    decision_attempts: int = 0
+    decision_repaired: bool = False
+    decision_invalid_reason: str = ""
+    matched_chunk_ids: list[str] = field(default_factory=list)
+    used_chunk_ids: list[str] = field(default_factory=list)
+    new_usable_chunk_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
 class RetrievalLoopState:
     original_qu: QueryUnderstandingResult
-    # 未收口合并候选池：str(content_id) → 候选 dict（含 document 供精排；
-    # 不加载详情，详情的唯一事实来源是 effective.content_map，§5.1）。
-    # dict 保序：初始轮在前、补检轮按次追加（保序兜底路径依赖此顺序）。
     raw_items_by_content_id: dict = field(default_factory=dict)
     rounds: list[RetrievalLoopRound] = field(default_factory=list)
     max_additional_searches: int = 1
     additional_searches_used: int = 0
     stopped_by: str = "gate_skip"
     facts: list[dict] = field(default_factory=list)
-    effective: Any = None          # finalization 后写入（= ctx.artifacts["retrieval"]）
-    initial_total_count: int = 0   # §5.3：total_count 保留首次检索统计值
-    initial_subqueries: int = 0     # P1 §15：初始多查询召回的子查询数（0=单查询）
-    # P2 §17.1：请求级工具动作预算（挂载点之一；与 ctx.artifacts 共享同一对象）
+    effective: Any = None
+    initial_total_count: int = 0
+    initial_subqueries: int = 0
     tool_budget: Any = None
-    # P2 §18：上轮工具结果消息（isError 反馈），喂给下一轮决策
     last_tool_results: list[str] = field(default_factory=list)
-    # 已尝试的工具调用签名（tool+args 规范化 JSON），用于去重防止同调用空转（组件化修复）
     tried_tools: list[str] = field(default_factory=list)
+    seen_matched_chunk_ids: set[str] = field(default_factory=set)
+    seen_used_chunk_ids: set[str] = field(default_factory=set)
+    decision_calls_used: int = 0
+    decision_repairs: int = 0
     elapsed_ms: int = 0
 
 
@@ -98,17 +100,23 @@ def new_loop_state(
 ) -> RetrievalLoopState:
     """以初始轮候选构建循环状态（按 content_id 去重，标记 _loop_round=0）。"""
     pool: dict[str, dict] = {}
+    seen_matched: set[str] = set()
+    seen_used: set[str] = set()
     for it in initial_items or []:
         cid = str(it.get("content_id"))
         if cid in pool:
             continue
         it.setdefault("_loop_round", 0)
         pool[cid] = it
+        seen_matched.update(str(x) for x in (it.get("matched_chunk_ids") or []) if x)
+        seen_used.update(str(x) for x in (it.get("used_chunk_ids") or []) if x)
     return RetrievalLoopState(
         original_qu=original_qu,
         raw_items_by_content_id=pool,
         max_additional_searches=max_additional_searches,
         initial_total_count=initial_total_count,
+        seen_matched_chunk_ids=seen_matched,
+        seen_used_chunk_ids=seen_used,
     )
 
 
@@ -127,6 +135,8 @@ def loop_metadata(state: RetrievalLoopState | None,
             "effective_unique_count": len(state.raw_items_by_content_id),
             "stopped_by": state.stopped_by,
             "elapsed_ms": state.elapsed_ms,
+            "decision_calls_used": state.decision_calls_used,
+            "decision_repairs": state.decision_repairs,
         }
         if state.initial_subqueries:
             meta["retrieval_loop"]["subqueries_used"] = state.initial_subqueries
@@ -137,7 +147,6 @@ def loop_metadata(state: RetrievalLoopState | None,
     return meta
 
 
-# ── 质量门（§6：循环入口，纯计算、零调用） ──────────────────────────────
 
 
 def _is_time_listing(qu: QueryUnderstandingResult) -> bool:
@@ -174,7 +183,6 @@ def loop_gate_hit(
     return True, "llm_decision"
 
 
-# ── 决策协议（§7 + P2 §18 受限工具动作） ────────────────────────────────
 
 DECISION_SYSTEM = (
     "你是收藏问答系统的检索决策器。判断当前候选资料是否足以回答用户问题，不足则决定补充方式。\n"
@@ -207,14 +215,87 @@ def _normalize_query(q: str) -> str:
     return re.sub(r"[^\w\u4e00-\u9fff]+", "", (q or "").lower())
 
 
-def _build_candidate_brief(items: list[dict], *,
-                           max_items: int = 8, frag_chars: int = 120) -> str:
-    """候选摘要（标题 / document 片段；条数受控）。
+def _truncate_tokens(text: str, max_tokens: int) -> str:
+    text = (text or "").strip()
+    if not text or max_tokens <= 0:
+        return ""
+    total = count_tokens(text)
+    if total <= max_tokens:
+        return text
+    ratio = max_tokens / max(1, total)
+    cut = max(1, int(len(text) * ratio))
+    prefix = text[:cut]
+    floor = int(cut * 0.65)
+    positions = [prefix.rfind(ch) for ch in "。！？.!?\n；;"]
+    boundary = max(positions)
+    if boundary >= floor:
+        prefix = prefix[:boundary + 1]
+    return prefix.rstrip()
 
-    决策输入只用候选池已有字段（§7/验收 #21）——不触发详情加载。
-    """
+
+def _query_terms(query: str) -> list[str]:
+    terms: list[str] = []
+    for value in re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{2,}", query or ""):
+        if value not in terms:
+            terms.append(value)
+        if re.fullmatch(r"[\u4e00-\u9fff]{3,}", value):
+            for i in range(len(value) - 1):
+                term = value[i:i + 2]
+                if term not in terms:
+                    terms.append(term)
+    return terms
+
+
+def _query_window(text: str, query: str, max_tokens: int) -> str:
+    text = (text or "").strip()
+    if not text or max_tokens <= 0:
+        return ""
+    total = count_tokens(text)
+    if total <= max_tokens:
+        return text
+    positions = [
+        text.lower().find(term.lower())
+        for term in _query_terms(query)
+        if text.lower().find(term.lower()) >= 0
+    ]
+    if not positions:
+        return _truncate_tokens(text, max_tokens)
+    ratio = max_tokens / max(1, total)
+    approx_chars = max(1, int(len(text) * ratio))
+    focus = min(positions)
+    start = max(0, focus - max(1, approx_chars // 3))
+    window = text[start:start + approx_chars]
+    return _truncate_tokens(window, max_tokens)
+
+
+def _candidate_snippet(item: dict, query: str, max_tokens: int) -> tuple[str, str]:
+    chunks = list(item.get("matched_chunks") or [])
+    if chunks:
+        chunk = chunks[0]
+        return (
+            str(chunk.get("chunk_id") or ""),
+            _query_window(str(chunk.get("text") or ""), query, max_tokens),
+        )
+    best = item.get("best_chunk") or {}
+    return (
+        str(best.get("chunk_id") or ""),
+        _query_window(str(item.get("document") or ""), query, max_tokens),
+    )
+
+
+def _build_candidate_brief(
+    items: list[dict],
+    *,
+    query: str = "",
+    body_items: int = 5,
+    body_tokens: int = 300,
+    title_items: int = 8,
+    total_tokens: int = 2400,
+) -> str:
+    """Build a token-bounded, query-focused candidate brief."""
     lines: list[str] = []
     seen: set[str] = set()
+    used_tokens = 0
     for it in items or []:
         if it.get("is_comment_match"):
             continue
@@ -223,9 +304,22 @@ def _build_candidate_brief(items: list[dict], *,
             continue
         seen.add(cid)
         title = str(it.get("title") or f"content://{cid}")[:60]
-        frag = str(it.get("document") or "")[:frag_chars]
-        lines.append(f"- {title}：{frag}" if frag else f"- {title}")
-        if len(lines) >= max_items:
+        index = len(lines)
+        if index < body_items:
+            chunk_id, frag = _candidate_snippet(it, query, body_tokens)
+            score = float(it.get("score") or 0.0)
+            head = f"- [content_id={cid}][score={score:.4f}] {title}"
+            if chunk_id:
+                head += f" [chunk_id={chunk_id}]"
+            line = f"{head}\n  {frag}" if frag else head
+        else:
+            line = f"- [content_id={cid}] {title}"
+        cost = count_tokens(line)
+        if lines and used_tokens + cost > total_tokens:
+            break
+        lines.append(line)
+        used_tokens += cost
+        if len(lines) >= title_items:
             break
     return "\n".join(lines) if lines else "（无候选资料）"
 
@@ -247,10 +341,9 @@ def _parse_decision(text: str, tried_queries: list[str]) -> dict:
             return {"action": "invalid", "reason": "empty_query"}
         tried_norm = {_normalize_query(t) for t in tried_queries}
         if _normalize_query(q) in tried_norm:
-            return {"action": "invalid", "reason": "duplicate_query"}
+            return {"action": "stop", "reason": "duplicate_query"}
         return {"action": "search", "query": q}
     if action == "tool":
-        # P2 §18：受限工具动作（白名单/Schema 校验归调度器五段管道）
         tool = str(obj.get("tool") or "").strip()
         if not tool:
             return {"action": "invalid", "reason": "missing_tool"}
@@ -258,7 +351,6 @@ def _parse_decision(text: str, tried_queries: list[str]) -> dict:
         return {"action": "tool", "tool": tool,
                 "args": args if isinstance(args, dict) else {}}
     if action == "batch":
-        # P2 §17.1：每轮至多一个批次（调用数 ≤ 剩余预算，超限整批拒绝）
         calls = obj.get("calls")
         if not isinstance(calls, list) or not calls:
             return {"action": "invalid", "reason": "empty_batch"}
@@ -284,11 +376,10 @@ class DecisionContext:
     """
 
     query: str = ""
-    brief: str = ""                       # 候选摘要（_build_candidate_brief 产物）
-    facts_txt: str = "[]"                 # 已确认事实（JSON 截断后文本）
-    budget_lines: list = field(default_factory=list)   # 预算余量 + 上轮工具结果
-    hints_txt: str = ""                   # 话题检索记忆提示（QA 启用）
-    # 可选：候选 items（供 expand_related 锚点可见等；QA 保持 None 不使用）
+    brief: str = ""
+    facts_txt: str = "[]"
+    budget_lines: list = field(default_factory=list)
+    hints_txt: str = ""
     candidate_items: list | None = None
 
 
@@ -296,14 +387,22 @@ def build_qa_decision_context(
     state: RetrievalLoopState,
     *,
     user_id: str = "",
+    loop_cfg: Any = None,
 ) -> DecisionContext:
     """QA 决策上下文构造器（QA-③ 守门：与升级前 decide_next_action 内部
     逐字节一致——brief/facts/budget/hints 的口径与截断完全复刻）。"""
     query = state.original_qu.resolved_query or ""
-    brief = _build_candidate_brief(merged_items(state))
+    loop_cfg = loop_cfg or get_config().retrieval_loop
+    brief = _build_candidate_brief(
+        merged_items(state),
+        query=query,
+        body_items=loop_cfg.brief_body_items,
+        body_tokens=loop_cfg.brief_body_tokens,
+        title_items=loop_cfg.brief_title_items,
+        total_tokens=loop_cfg.brief_total_tokens,
+    )
     facts_txt = json.dumps(state.facts, ensure_ascii=False)[:500] if state.facts else "[]"
 
-    # P2 §17.1/§18：预算余量 + 上轮工具结果反馈（错误即消息）
     budget_lines: list[str] = []
     budget = state.tool_budget
     if budget is not None:
@@ -311,7 +410,6 @@ def build_qa_decision_context(
     if state.last_tool_results:
         feedback = "\n".join(f"- {m[:300]}" for m in state.last_tool_results[:6])
         budget_lines.append(f"上轮工具结果：\n{feedback}")
-    # 已尝试工具调用清单（去重约束喂给决策模型，降低同工具+同词重复概率）
     if getattr(state, "tried_tools", None):
         _tt = []
         for _s in state.tried_tools:
@@ -326,7 +424,6 @@ def build_qa_decision_context(
         if _tt:
             budget_lines.append("已尝试工具调用：\n" + "\n".join(_tt[:6]))
 
-    # P2 §19：话题检索记忆（候选提示 / 查询改写提示，best-effort；QA 专属）
     hints_txt = ""
     if user_id:
         try:
@@ -337,7 +434,7 @@ def build_qa_decision_context(
                 hc = "、".join(hints.get("content_ids") or [])
                 hints_txt = (f"\n该话题近期检索记录：检索词（{hq}）"
                              f"；命中过 content_id（{hc}）——仅作改写参考")
-        except Exception:  # noqa: BLE001 —— 记忆提示 best-effort
+        except Exception:
             pass
     return DecisionContext(query=query, brief=brief, facts_txt=facts_txt,
                            budget_lines=budget_lines, hints_txt=hints_txt)
@@ -347,11 +444,12 @@ def build_dag_decision_context(
     state: RetrievalLoopState,
     *,
     user_id: str = "",
+    loop_cfg: Any = None,
 ) -> DecisionContext:
     """DAG 决策上下文构造器（组件化规格 §3.1）：与 QA 分属两个构造器，但同样
     启用话题记忆；额外暴露候选 items（供 expand_related 锚点等后续使用）。
     复用的字段组装（query/brief/facts/budget/hints）与 QA 构造器同源，保证一致。"""
-    ctx = build_qa_decision_context(state, user_id=user_id)
+    ctx = build_qa_decision_context(state, user_id=user_id, loop_cfg=loop_cfg)
     ctx.candidate_items = list(merged_items(state))
     return ctx
 
@@ -364,12 +462,9 @@ async def decide_next_action(
     request_id: str = "",
     *,
     tried_queries: list[str],
+    state: RetrievalLoopState | None = None,
 ) -> dict:
-    """决策模型（§7 + P2 §18）：stop / search / tool / batch。
-
-    组件化后只读 DecisionContext；no_thinking、temperature=0.2；
-    决策 prompt 与工具协议按 phase/decision_system 注入（规格 §3.1）。
-    """
+    """Decide with structured JSON and a request-level repair budget."""
     from omnibox_agent.services.llm_service import generate
     from omnibox_agent.services.retrieval_tools import tool_protocol_text
     from omnibox_agent.agent.events import emit as _emit
@@ -387,56 +482,124 @@ async def decide_next_action(
                      "{tool_protocol}", tool_protocol_text(phase))},
                 {"role": "user", "content": user}]
 
-    # 小模型优先（用户决策 2026-09-07）：决策任务形态简单（四选一动作 +
-    # 一句话改写），先走 4B 小模型（决策配置，QA-① 守门：新字段未配置时
-    # 回退 intent_router 同源、零回归），输出非法或异常回退默认大模型。
+    max_calls = max(1, int(getattr(loop_cfg, "decision_max_calls", 2) or 2))
+    repair_budget = max(0, int(getattr(loop_cfg, "decision_repair_budget", 1) or 0))
+    response_format = {"type": "json_object"}
+
+    def _remaining() -> int:
+        used = state.decision_calls_used if state is not None else 0
+        return max(0, max_calls - used)
+
+    def _consume() -> None:
+        if state is not None:
+            state.decision_calls_used += 1
+
+    def _repair_messages(raw: str, reason: str) -> list[dict]:
+        return [
+            *messages,
+            {"role": "assistant", "content": (raw or "")[:2000]},
+            {"role": "user", "content": (
+                f"上一条输出不符合协议，错误原因：{reason}。"
+                "只输出一个符合 JSON Schema 的 JSON 对象，不要 Markdown，不要解释。"
+            )},
+        ]
+
+    async def _emit_decision(model: str, decision: dict, repaired: bool) -> None:
+        await _emit(
+            "decision",
+            phase=phase,
+            request_id=request_id,
+            model=model,
+            action=decision.get("action"),
+            repaired=repaired,
+            reason=decision.get("reason"),
+        )
+
+    small_text = ""
+    small_reason = ""
+    small_available = False
     small_model_enabled = bool(getattr(loop_cfg, "decision_small_model_enabled", True))
-    if small_model_enabled:
+    if small_model_enabled and _remaining() > 0:
         try:
             from omnibox_agent.services.llm_langchain import generate as lg_generate
             model_name = str(getattr(loop_cfg, "decision_small_model_name", "") or "")
             base_url = str(getattr(loop_cfg, "decision_small_model_base_url", "") or "")
             api_key = str(getattr(loop_cfg, "decision_small_model_api_key", "") or "")
             if not (model_name and api_key):
-                # QA-① 回退：与升级前同源（intent_router 的 4B 小模型/系统 key）
                 l2_cfg = get_config().intent_router
                 model_name = l2_cfg.model_name or ""
                 base_url = l2_cfg.base_url or ""
                 api_key = l2_cfg.api_key or ""
             if model_name and api_key:
+                small_available = True
+                _consume()
                 small_text = await lg_generate(
                     messages,
                     ai_config={"modelName": model_name,
                                "baseUrl": base_url,
                                "apiKey": api_key},
-                    temperature=0.2,
+                    temperature=0,
                     max_tokens=loop_cfg.decision_max_tokens,
                     no_thinking=True,
+                    response_format=response_format,
                 )
                 small_dec = _parse_decision(small_text, tried_queries)
                 if small_dec.get("action") != "invalid":
-                    await _emit("decision", phase=phase, request_id=request_id,
-                                model="small", action=small_dec.get("action"))
+                    await _emit_decision("small", small_dec, False)
                     return small_dec
+                small_reason = str(small_dec.get("reason") or "invalid")
                 await _emit("decision_fallback", phase=phase, request_id=request_id,
-                            model="small", reason=str(small_dec.get("reason")))
-        except Exception as e:  # noqa: BLE001 —— 小模型异常回退大模型
+                            model="small", reason=small_reason)
+        except Exception as e:
+            small_reason = str(e)
             await _emit("decision_fallback", phase=phase, request_id=request_id,
                         model="small", reason=str(e))
 
+    repaired = bool(small_available and small_text and repair_budget > 0 and _remaining() > 0)
+    big_messages = _repair_messages(small_text, small_reason or "invalid") if repaired else messages
+    if _remaining() <= 0:
+        return {"action": "budget", "reason": "decision_budget_exhausted"}
+
+    _consume()
     text = await generate(
-        messages,
-        temperature=0.2,
+        big_messages,
+        temperature=0,
         max_tokens=loop_cfg.decision_max_tokens,
         no_thinking=True,
+        response_format=response_format,
     )
     dec = _parse_decision(text, tried_queries)
-    await _emit("decision", phase=phase, request_id=request_id,
-                model="big", action=dec.get("action"))
-    return dec
+    if repaired and state is not None:
+        state.decision_repairs += 1
+    if dec.get("action") != "invalid":
+        await _emit_decision("big", dec, repaired)
+        if repaired:
+            dec["repaired"] = True
+        return dec
+
+    invalid_reason = str(dec.get("reason") or "invalid")
+    if repaired or repair_budget <= 0 or _remaining() <= 0:
+        await _emit_decision("big", dec, repaired)
+        return dec
+
+    repair_messages = _repair_messages(text, invalid_reason)
+    _consume()
+    if state is not None:
+        state.decision_repairs += 1
+    repaired_text = await generate(
+        repair_messages,
+        temperature=0,
+        max_tokens=min(int(loop_cfg.decision_max_tokens), 256),
+        no_thinking=True,
+        response_format=response_format,
+    )
+    repaired_dec = _parse_decision(repaired_text, tried_queries)
+    if repaired_dec.get("action") != "invalid":
+        repaired_dec["repaired"] = True
+    await _emit_decision("big", repaired_dec, True)
+    return repaired_dec
 
 
-# ── 主循环（§5.2/§5.3/§7/§9） ───────────────────────────────────────────
 
 
 def _inherit_qu(original_qu: QueryUnderstandingResult, query: str) -> QueryUnderstandingResult:
@@ -461,6 +624,27 @@ def _merge_into_pool(state: RetrievalLoopState,
         rep = state.raw_items_by_content_id.get(cid)
         if rep is not None:
             rep.setdefault("_pool_ranks", []).extend(it.get("_pool_ranks") or [])
+            rep["matched_chunk_ids"] = sorted({
+                *(rep.get("matched_chunk_ids") or []),
+                *(it.get("matched_chunk_ids") or []),
+            })
+            rep["used_chunk_ids"] = sorted({
+                *(rep.get("used_chunk_ids") or []),
+                *(it.get("used_chunk_ids") or []),
+            })
+            merged_chunks = {
+                str(chunk.get("chunk_id") or ""): chunk
+                for chunk in (rep.get("matched_chunks") or [])
+                if chunk.get("chunk_id")
+            }
+            for chunk in it.get("matched_chunks") or []:
+                chunk_id = str(chunk.get("chunk_id") or "")
+                if chunk_id:
+                    merged_chunks[chunk_id] = chunk
+            rep["matched_chunks"] = list(merged_chunks.values())
+            if float(it.get("score") or 0.0) > float(rep.get("score") or 0.0):
+                rep["best_chunk"] = dict(it.get("best_chunk") or {})
+                rep["score"] = it.get("score")
             continue
         state.raw_items_by_content_id[cid] = it
         added.append(it.get("content_id"))
@@ -481,36 +665,58 @@ async def _loop_round(
 ) -> dict:
     """单轮：决策 →（可选）补检 / 工具批次 → 轮内截断合并。
 
-    返回 {"result": stop|invalid|search|tool|no_gain|failed|budget_rejected, ...}。
+    返回 {"result": stop|invalid|budget|search|tool|no_gain|failed|budget_rejected, ...}。
     异常只捕 Exception——CancelledError（真取消）必须原样上抛（§9）。
     """
     from omnibox_agent.agent.events import emit as emit_event
     from omnibox_agent.agent.loop import run_blocking
     from omnibox_agent.services.ask_orchestrator import retrieve_candidates
 
+    decision_calls_before = state.decision_calls_used
     try:
         builder = decision_ctx_builder or build_qa_decision_context
         decision_ctx = builder(
-            state, user_id=str((request_input or {}).get("user_id", "")))
+            state,
+            user_id=str((request_input or {}).get("user_id", "")),
+            loop_cfg=loop_cfg,
+        )
         decision = await decide_next_action(
             decision_ctx, loop_cfg, decision_system, phase,
             request_id=_request_id(request_input),
-            tried_queries=tried_queries)
-    except Exception as e:  # noqa: BLE001 —— LLM 失败归类为轮失败（§7）
-        return {"result": "failed", "error": f"decision: {str(e)[:150]}"}
+            tried_queries=tried_queries,
+            state=state)
+    except Exception as e:
+        return {
+            "result": "failed",
+            "error": f"decision: {str(e)[:150]}",
+            "decision_attempts": state.decision_calls_used - decision_calls_before,
+            "decision_repaired": False,
+        }
+
+    def _with_decision_stats(payload: dict) -> dict:
+        payload["decision_attempts"] = state.decision_calls_used - decision_calls_before
+        payload["decision_repaired"] = bool(decision.get("repaired"))
+        if decision.get("action") == "invalid":
+            payload["decision_invalid_reason"] = decision.get("reason")
+        return payload
 
     if decision["action"] == "stop":
-        return {"result": "stop", "reason": decision.get("reason")}
+        return _with_decision_stats({"result": "stop", "reason": decision.get("reason")})
     if decision["action"] == "invalid":
-        return {"result": "invalid", "error": decision.get("reason")}
+        return _with_decision_stats({"result": "invalid", "error": decision.get("reason")})
+    if decision["action"] == "budget":
+        return _with_decision_stats({
+            "result": "budget",
+            "error": decision.get("reason") or "decision_budget_exhausted",
+        })
 
-    # ── P2 §18：受限工具动作（单调用 / 批次），经五段受控管道 ──
     if decision["action"] in ("tool", "batch"):
-        return await _tool_round(
+        payload = await _tool_round(
             state, tried_queries, decision,
             account_ids=account_ids, request_input=request_input,
             retrieval_cfg=retrieval_cfg, loop_cfg=loop_cfg,
             phase=phase)
+        return _with_decision_stats(payload)
 
     q = decision["query"]
     tried_queries.append(q)
@@ -518,8 +724,6 @@ async def _loop_round(
                      query=q[:200], round=len(state.rounds) + 1)
     try:
         qu = _inherit_qu(state.original_qu, q)
-        # 剥离会话指代消解键：补检词是决策模型对消解语义的改写，
-        # 不剥离会让 retrieve_candidates 用旧消解词覆盖补检词（§5.2）
         ri = {**(request_input or {}), "query": q}
         ri.pop("_conv_resolved_query", None)
         pool = await run_blocking(
@@ -528,14 +732,14 @@ async def _loop_round(
             candidate_n_override=loop_cfg.max_results_per_search,
         )
         items = pool.items
-    except Exception as e:  # noqa: BLE001 —— 含 ExecutorBusyError（§10）
+    except Exception as e:
         await emit_event("tool_done", phase=phase, tool="retrieve_search",
                          ok=False, error=str(e)[:150])
         return {"result": "failed", "query": q, "error": str(e)[:200]}
     await emit_event("tool_done", phase=phase, tool="retrieve_search",
                      ok=True, hits=len(items))
 
-    return _merge_round_items(state, [q], items, loop_cfg)
+    return _with_decision_stats(_merge_round_items(state, [q], items, loop_cfg))
 
 
 def _merge_round_items(
@@ -551,7 +755,6 @@ def _merge_round_items(
     话题检索记忆微调不在此处：统一在收口层（finalize_retrieval）统一
     排序之后执行，避免被统一重算/精排覆盖（问题③）。
     """
-    # 每轮先截断再合并（§5.3）：轮内按分取前 max_results_per_search
     cap = loop_cfg.max_results_per_search
     mains = [it for it in items if not it.get("is_comment_match")][:cap]
     comments = [it for it in items if it.get("is_comment_match")][:cap]
@@ -560,11 +763,45 @@ def _merge_round_items(
         it["_loop_round"] = round_idx
 
     added = _merge_into_pool(state, mains + comments)
+    round_matched = {
+        str(chunk_id)
+        for it in mains + comments
+        for chunk_id in (it.get("matched_chunk_ids") or [])
+        if chunk_id
+    }
+    round_used = {
+        str(chunk_id)
+        for it in mains + comments
+        for chunk_id in (it.get("used_chunk_ids") or [])
+        if chunk_id
+    }
+    new_matched = round_matched - state.seen_matched_chunk_ids
+    new_usable = new_matched & round_used
+    state.seen_matched_chunk_ids.update(round_matched)
+    state.seen_used_chunk_ids.update(round_used)
     state.additional_searches_used += 1
     q = "; ".join(queries)[:200] if queries else None
-    if not added:
-        return {"result": "no_gain", "query": q, "added": []}
-    return {"result": kind, "query": q, "added": added}
+    chunk_gain_enabled = bool(getattr(loop_cfg, "chunk_gain_enabled", True))
+    has_gain = bool(added)
+    if chunk_gain_enabled and (round_matched or round_used):
+        has_gain = has_gain or bool(new_usable)
+    if not has_gain:
+        return {
+            "result": "no_gain",
+            "query": q,
+            "added": [],
+            "matched_chunk_ids": sorted(round_matched),
+            "used_chunk_ids": sorted(round_used),
+            "new_usable_chunk_ids": [],
+        }
+    return {
+        "result": kind,
+        "query": q,
+        "added": added,
+        "matched_chunk_ids": sorted(round_matched),
+        "used_chunk_ids": sorted(round_used),
+        "new_usable_chunk_ids": sorted(new_usable),
+    }
 
 
 async def _tool_round(
@@ -594,8 +831,6 @@ async def _tool_round(
     if state.tool_budget is None:
         state.tool_budget = ensure_request_tool_budget(None)
 
-    # 工具去重（同 tool + 同 query 视为重复，对齐 search 的 duplicate_query 语义）；
-    # 无 query 的工具按全参签名去重。
     def _sig(c: dict) -> str:
         _q = str((c.get("args") or {}).get("query") or "").strip()
         if _q:
@@ -615,7 +850,7 @@ async def _tool_round(
         from omnibox_agent.agent.events import emit as _emit
         await _emit("tool_turn_start", phase=phase, request_id=_rid,
                     tools=[c.get("tool") for c in calls], queries=_queries)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     outcome = await dispatch_tool_batch(
         calls,
@@ -636,7 +871,7 @@ async def _tool_round(
                     infra=outcome.infra_error is not None,
                     candidates=len(outcome.candidate_items or []),
                     facts=len(outcome.facts or []))
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
     if outcome.budget_rejected:
@@ -648,7 +883,6 @@ async def _tool_round(
         return {"result": "failed",
                 "error": str(_unwrap_error(outcome.infra_error))[:200]}
 
-    # 记录本次成功执行的工具签名（去重依据）；查询词计入已尝试；结果消息喂下一轮决策
     for _s in _sigs:
         if _s not in state.tried_tools:
             state.tried_tools.append(_s)
@@ -659,14 +893,12 @@ async def _tool_round(
     state.last_tool_results = [f"{r.tool}: {r.message}"
                                for r in outcome.results if r.message]
     for fact in outcome.facts:
-        state.facts.append(fact)          # count 事实 → facts（§18，不进 fused_items）
+        state.facts.append(fact)
 
     if outcome.candidate_items:
         return _merge_round_items(
             state, queries, outcome.candidate_items, loop_cfg, kind="tool")
 
-    # 无候选增量：有事实或错误反馈 → 有进展，轮次记账后继续（剩余预算内
-    # 改写重试，#9）；既无候选也无事实也无错误 → no_gain 终止（对齐 P0）
     state.additional_searches_used += 1
     if outcome.facts or any(r.is_error for r in outcome.results):
         return {"result": "tool", "query": "; ".join(queries)[:200] or None,
@@ -691,7 +923,7 @@ async def run_retrieval_loop(
 ) -> RetrievalLoopState:
     """有界迭代检索循环（§7）：进入循环 ≠ 执行补检（stop/no_gain 零检索）。
 
-    终止优先级（轮末）：llm_stop → invalid → no_gain → budget → failed；
+    终止优先级（轮末）：llm_stop → invalid → budget → no_gain → failed；
     deadline 经 asyncio.wait_for 显式实现（单轮/整体），超时捕获为该轮
     失败——真取消（CancelledError）不捕，直接上抛终止循环（§9）。
 
@@ -714,7 +946,7 @@ async def run_retrieval_loop(
                     query=(state.original_qu.resolved_query or "")[:100],
                     pool=len(state.raw_items_by_content_id),
                     max=state.max_additional_searches)
-    except Exception:  # noqa: BLE001 —— 事件 best-effort
+    except Exception:
         pass
     t0 = time.monotonic()
     deadline = t0 + float(loop_cfg.total_deadline_s)
@@ -728,11 +960,15 @@ async def run_retrieval_loop(
 
     entered = False
     while state.additional_searches_used < state.max_additional_searches:
+        decision_max_calls = max(
+            1, int(getattr(loop_cfg, "decision_max_calls", 2) or 2))
+        if state.decision_calls_used >= decision_max_calls:
+            state.stopped_by = "budget"
+            break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             state.stopped_by = "deadline"
             break
-        # 请求级共享轮次预算（组件化规格 §3.5：DAG 各子任务共池；QA 不传 → 零介入）
         if round_budget is not None:
             _rem = getattr(round_budget, "remaining", None)
             if callable(_rem) and int(_rem() or 0) <= 0:
@@ -742,25 +978,24 @@ async def run_retrieval_loop(
             if callable(_cons):
                 try:
                     _cons(1)
-                except Exception as _be:  # noqa: BLE001
+                except Exception as _be:
                     try:
                         await _emit("loop_budget_error", phase=phase,
                                     request_id=_rid, reason=str(_be))
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         pass
         entered = True
-        # 每轮至少一次事件 = 取消检测粒度（§9/#19）
         if progress_cb is not None:
             try:
                 await progress_cb(
                     "filtering",
                     f"正在补充检索（{state.additional_searches_used + 1}/"
                     f"{state.max_additional_searches}）…")
-            except Exception as _pe:  # noqa: BLE001 —— 发帧失败不影响检索
+            except Exception as _pe:
                 try:
                     await _emit("loop_progress_error", phase=phase,
                                 request_id=_rid, reason=str(_pe))
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
 
         r_start = time.monotonic()
@@ -777,7 +1012,6 @@ async def run_retrieval_loop(
                 timeout=min(float(loop_cfg.per_search_deadline_s), remaining),
             )
         except asyncio.TimeoutError:
-            # 单轮/整体超时：捕获为该轮失败，不得让 CancelledError 泄漏（§7）
             rec.action = "deadline"
             rec.error = "round deadline exceeded"
             rec.elapsed_ms = int((time.monotonic() - r_start) * 1000)
@@ -789,14 +1023,26 @@ async def run_retrieval_loop(
         rec.query = outcome.get("query")
         rec.added_content_ids = list(outcome.get("added") or [])
         rec.error = outcome.get("error")
+        rec.decision_attempts = int(outcome.get("decision_attempts") or 0)
+        rec.decision_repaired = bool(outcome.get("decision_repaired"))
+        rec.decision_invalid_reason = str(outcome.get("decision_invalid_reason") or "")
+        rec.matched_chunk_ids = list(outcome.get("matched_chunk_ids") or [])
+        rec.used_chunk_ids = list(outcome.get("used_chunk_ids") or [])
+        rec.new_usable_chunk_ids = list(outcome.get("new_usable_chunk_ids") or [])
         rec.elapsed_ms = int((time.monotonic() - r_start) * 1000)
         try:
             await _emit("loop_round", phase=phase, request_id=_rid,
                         index=len(state.rounds) + 1, result=res,
                         query=(rec.query or "")[:90],
                         added=len(rec.added_content_ids),
+                        decision_attempts=rec.decision_attempts,
+                        decision_repaired=rec.decision_repaired,
+                        decision_invalid_reason=rec.decision_invalid_reason,
+                        matched_chunks=len(rec.matched_chunk_ids),
+                        used_chunks=len(rec.used_chunk_ids),
+                        new_usable_chunks=len(rec.new_usable_chunk_ids),
                         pool=len(state.raw_items_by_content_id))
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         if res == "stop":
             rec.action = "stop"
@@ -804,6 +1050,9 @@ async def run_retrieval_loop(
         elif res == "invalid":
             rec.action = "invalid"
             state.stopped_by = "invalid"
+        elif res == "budget":
+            rec.action = "budget"
+            state.stopped_by = "budget"
         elif res == "failed":
             rec.action = "failed"
             state.stopped_by = "failed"
@@ -811,10 +1060,9 @@ async def run_retrieval_loop(
             rec.action = "no_gain"
             state.stopped_by = "no_gain"
         elif res == "budget_rejected":
-            # P2 §17.1：批大小超剩余预算/ticket 余量 → 整批拒绝，终止
             rec.action = "budget"
             state.stopped_by = "budget"
-        else:  # search / tool（有新增）
+        else:
             rec.action = "search" if res == "search" else "tool"
             state.rounds.append(rec)
             if state.additional_searches_used >= state.max_additional_searches:
@@ -825,7 +1073,6 @@ async def run_retrieval_loop(
         break
 
     if entered and state.stopped_by == "gate_skip":
-        # while 条件正常退出（预算耗尽路径在分支内已置 budget 的情况外）
         state.stopped_by = "budget"
     state.elapsed_ms = int((time.monotonic() - t0) * 1000)
     try:
@@ -835,6 +1082,6 @@ async def run_retrieval_loop(
                     rounds=state.additional_searches_used,
                     unique=len(state.raw_items_by_content_id),
                     elapsed_ms=state.elapsed_ms)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return state

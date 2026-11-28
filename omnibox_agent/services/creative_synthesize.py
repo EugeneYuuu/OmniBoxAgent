@@ -19,6 +19,12 @@ from typing import Any
 from omnibox_agent.core.config import get_config
 from omnibox_agent.models.note import SubTask, SubResult, ConflictPair, ReflectResult
 from omnibox_agent.services.llm_service import generate
+from omnibox_agent.services.evidence import (
+    fit_evidence_text,
+    format_evidence_pool,
+    merge_evidence,
+)
+from omnibox_agent.services.response_runtime import ensure_request_budget
 from omnibox_agent.agent.orchestration.intent_recognizer import (
     append_suggestions_instruction,
 )
@@ -29,22 +35,30 @@ log = logging.getLogger(__name__)
 # ── All-empty Short Circuit (§9.7) ──────────────────────────────────────
 
 def should_short_circuit(results: dict[str, SubResult]) -> bool:
-    """§9.7: If all sub-results are empty, skip Synthesize entirely.
-
-    Running Synthesize on empty content wastes an LLM call and risks hallucination.
-    """
+    """Skip Synthesize when no task has usable section text."""
     if not results:
         return True
-    return all(r.coverage_status == "empty" for r in results.values())
+    return not any((r.section_text or "").strip() for r in results.values())
 
 
 def build_short_circuit_response(results: dict[str, SubResult]) -> dict[str, Any]:
-    """Build the degraded response for all-empty short circuit."""
+    """Build a response that distinguishes empty content from task failure."""
+    failed = sorted(tid for tid, r in results.items() if r.degraded_reason)
     missing = [tid for tid, r in results.items() if r.coverage_status == "empty"]
+    if failed:
+        return {
+            "answer": "内容生成暂时失败，请稍后重试。",
+            "confidence": "low",
+            "missing": missing,
+            "failed": failed,
+            "partial": False,
+            "degraded_reason": "task_failure",
+        }
     return {
         "answer": "收藏中暂无与该问题相关的内容。建议补充收藏相关笔记后再试。",
         "confidence": "empty",
         "missing": missing,
+        "failed": [],
         "partial": False,
     }
 
@@ -66,7 +80,7 @@ def aggregate_confidence(results: dict[str, SubResult]) -> str:
         return "empty"
 
     for r in results.values():
-        if r.coverage_status == "sparse" or r.degraded_reason or r.confidence == "low":
+        if r.coverage_status == "sparse" or r.degraded_reason or r.confidence == "low" or r.partial:
             return "low"
 
     return "normal"
@@ -126,11 +140,20 @@ async def synthesize(
     ]
 
     # 5. Partial flag
-    partial = False
+    partial = any(r.partial for r in results.values())
+    evidence_pool = merge_evidence(results.values())
+    evidence_text = fit_evidence_text(
+        format_evidence_pool(evidence_pool),
+        max(512, budget // 2),
+    )
+    evidence_gaps = sorted({
+        gap for result in results.values() for gap in (result.gaps or []) if gap
+    })
 
     # 6. Build Synthesize prompt
     prompt = _build_synthesize_prompt(
-        sections_text, bg_text, conflicts, missing, partial, ctx
+        sections_text, bg_text, conflicts, missing, partial, ctx,
+        evidence_text=evidence_text,
     )
 
     # §5.3：技能指令注入（合成阶段）。防御性读取，skills 为 None 时不注入。
@@ -156,7 +179,14 @@ async def synthesize(
     ctx.llm_call_count += 1
     max_tokens = cfg.generation.synthesize_max_tokens
     answer = ""
+    synthesis_failed = False
+    synthesis_failure_reason = ""
+    runtime_budget = ensure_request_budget(ctx, cfg)
+    runtime_budget.begin_writer()
+    writer_timeout = runtime_budget.writer_timeout(180.0)
     try:
+        if writer_timeout <= 0:
+            raise asyncio.TimeoutError("writer reserve exhausted")
         if token_cb is not None:
             from omnibox_agent.services.llm_service import stream_chat
 
@@ -175,26 +205,56 @@ async def synthesize(
             # 不再出数据，而此前 httpx read 超时为 None + 此处无 wait_for → 整请求
             # 无限挂起（status 永远 running、前端"卡住"）。超时保留已生成部分，
             # 走下方 except 分支：partial 答案优于无限挂起。
-            await asyncio.wait_for(_collect(), timeout=180)
+            await asyncio.wait_for(_collect(), timeout=writer_timeout)
         else:
-            answer = await generate(
-                prompt,
-                temperature=0.7, max_tokens=max_tokens,
-                no_thinking=True,
-                reasoning_cb=reasoning_cb,
+            answer = await asyncio.wait_for(
+                generate(
+                    prompt,
+                    temperature=0.7, max_tokens=max_tokens,
+                    no_thinking=True,
+                    reasoning_cb=reasoning_cb,
+                ),
+                timeout=writer_timeout,
             )
+    except asyncio.TimeoutError as e:
+        log.error("Synthesize timed out: %s — using fallback merge", e)
+        synthesis_failed = True
+        synthesis_failure_reason = "generation_timeout"
+        if not answer:
+            answer = _fallback_synthesize(
+                section_results, bg_text, missing, partial,
+                evidence=evidence_pool,
+            )
+            if token_cb is not None:
+                await token_cb(answer)
     except Exception as e:
         log.error("Synthesize LLM failed: %r — using fallback merge", e)
+        synthesis_failed = True
+        synthesis_failure_reason = "synthesis_failed"
         if not answer:
-            answer = _fallback_synthesize(section_results, bg_text, missing, partial)
+            answer = _fallback_synthesize(
+                section_results, bg_text, missing, partial,
+                evidence=evidence_pool,
+            )
             if token_cb is not None:
                 await token_cb(answer)
 
+    if not answer.strip():
+        synthesis_failed = True
+        synthesis_failure_reason = "synthesis_empty"
+        answer = _fallback_synthesize(
+            section_results, bg_text, missing, partial,
+            evidence=evidence_pool,
+        )
+        if token_cb is not None:
+            await token_cb(answer)
+
     # 8. Collect all sources
-    all_sources = set()
-    for r in results.values():
-        all_sources.update(r.sources)
-    if variant_pool:
+    all_sources = {
+        item.content_id for item in evidence_pool
+        if item.content_id and item.source_kind != "external"
+    }
+    if not evidence_pool and variant_pool:
         for d in variant_pool:
             cid = d.get("content_id")
             if cid:
@@ -202,13 +262,18 @@ async def synthesize(
 
     # 9. Confidence
     confidence = aggregate_confidence(results)
+    if synthesis_failed:
+        confidence = "low"
 
     return {
         "answer": answer.strip(),
         "confidence": confidence,
         "sources": list(all_sources),
         "missing": missing,
-        "partial": partial,
+        "gaps": evidence_gaps,
+        "evidence": evidence_pool,
+        "partial": partial or synthesis_failed,
+        "degraded_reason": synthesis_failure_reason if synthesis_failed else "",
     }
 
 
@@ -275,6 +340,8 @@ def _build_synthesize_prompt(
     missing: list[str],
     partial: bool,
     ctx: Any,
+    *,
+    evidence_text: str = "",
 ) -> list[dict]:
     """Build the Synthesize LLM prompt.
 
@@ -289,6 +356,10 @@ def _build_synthesize_prompt(
 
     # Format background
     bg_str = f"\n--- 补充素材 ---\n{bg_text}\n" if bg_text else ""
+    evidence_str = (
+        f"\n--- 共享证据池（按 content_id 去重） ---\n{evidence_text}\n"
+        if evidence_text else ""
+    )
 
     # Format conflicts
     conflict_str = ""
@@ -332,6 +403,7 @@ def _build_synthesize_prompt(
 
     user_prompt = (
         f"以下是可用的素材，请合成一篇直接回答用户问题的回答:\n"
+        f"{evidence_str}"
         f"{sections_str}"
         f"{bg_str}"
         f"{conflict_str}"
@@ -374,12 +446,27 @@ def _fallback_synthesize(
     bg_text: str,
     missing: list[str],
     partial: bool,
+    evidence: list[Any] | None = None,
 ) -> str:
-    """Fallback: simple concatenation when LLM synthesis fails."""
+    """Fallback from the shared evidence pool when the Writer fails."""
     parts = []
-    for r in section_results:
-        if r.section_text:
-            parts.append(r.section_text)
+    grouped: dict[str, list[str]] = {}
+    for item in evidence or []:
+        label = item.source or item.content_id or "外部来源"
+        line = item.claim
+        if item.quote:
+            line = f"{line}：{item.quote[:220]}" if line else item.quote[:220]
+        if item.content_id and item.source_kind != "external":
+            label = f"[收藏内容 {item.content_id}](content://{item.content_id})"
+        grouped.setdefault(label, []).append(line)
+    for label, lines in grouped.items():
+        parts.append(f"- {label}\n  " + "\n  ".join(lines))
+
+    # Compatibility fallback for older callers/snapshots without evidence.
+    if not grouped:
+        for r in section_results:
+            if r.section_text:
+                parts.append(r.section_text)
 
     if bg_text:
         parts.append(f"\n参考信息:\n{bg_text}")

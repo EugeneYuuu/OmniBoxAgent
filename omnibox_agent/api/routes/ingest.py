@@ -3,6 +3,7 @@
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 
 from omnibox_agent.api.lifecycle import get_harness
 
@@ -37,10 +38,14 @@ async def ingest_content(request: Request):
     try:
         result = await ingest_note(note)
         log.info("Ingestion complete for content %s: %s", content_id, result)
-        return {"ok": True, **result}
+        ok = result.get("index_status") != "failed"
+        return JSONResponse(
+            status_code=200 if ok else 503,
+            content={"ok": ok, **result},
+        )
     except Exception as e:
         log.exception("Ingestion failed for content %s", content_id)
-        return {"ok": False, "reason": str(e)}
+        return JSONResponse(status_code=503, content={"ok": False, "reason": str(e)})
 
 
 @router.post("/backfill")
@@ -49,8 +54,6 @@ async def ingest_backfill(user_id: str | None = None):
     from omnibox_agent.services.note_loader import load_notes_for_user
     from omnibox_agent.services.ingestion import ingest_note
     from omnibox_agent.services.retrieval_store import get_account_ids
-    # get_all_user_ids lives in vector_sync (NOT retrieval_store) — importing it
-    # from the wrong module here previously caused an ImportError on this route.
     from omnibox_agent.services.vector_sync import get_all_user_ids
 
     try:
@@ -72,7 +75,9 @@ async def ingest_backfill(user_id: str | None = None):
             for note in notes:
                 try:
                     result = await ingest_note(note)
-                    if result.get("images_parsed", 0) > 0 or result.get("videos_queued", 0) > 0:
+                    if result.get("index_status") == "failed":
+                        total_failed += 1
+                    elif result.get("images_parsed", 0) > 0 or result.get("videos_queued", 0) > 0:
                         total_processed += 1
                     else:
                         total_skipped += 1
@@ -80,15 +85,19 @@ async def ingest_backfill(user_id: str | None = None):
                     log.warning("Backfill ingest failed for note %s: %s", note.id, e)
                     total_failed += 1
 
-        return {
-            "ok": True,
-            "processed": total_processed,
-            "skipped": total_skipped,
-            "failed": total_failed,
-        }
+        ok = total_failed == 0
+        return JSONResponse(
+            status_code=200 if ok else 503,
+            content={
+                "ok": ok,
+                "processed": total_processed,
+                "skipped": total_skipped,
+                "failed": total_failed,
+            },
+        )
     except Exception as e:
         log.exception("v4.1 backfill failed")
-        return {"ok": False, "reason": str(e)}
+        return JSONResponse(status_code=503, content={"ok": False, "reason": str(e)})
 
 
 @router.get("/video-tasks")
