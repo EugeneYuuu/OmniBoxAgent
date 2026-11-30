@@ -100,6 +100,7 @@ class EmbedStatusResponse(BaseModel):
 
 class EmbedDeleteRequest(BaseModel):
     content_ids: list[int] = Field(alias="contentIds")
+    user_id: str | None = Field(None, alias="userId")
 
     class Config:
         populate_by_name = True

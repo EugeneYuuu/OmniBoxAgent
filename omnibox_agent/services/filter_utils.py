@@ -17,6 +17,9 @@ Usage:
 切片粒度的过滤键是 `source_kind`（body / media / comment）。旧的多向量实现用
 `vec_type`（main / media / comments）表达同一件事，该字段与「每内容三条向量」
 的假设一起在切片化改造中废除——不再有写入方，也就不再有消费方。
+
+Facet handling follows Onyx/RAGFlow: structured constraints are compiled into
+the index query before vector ranking, instead of being applied after recall.
 """
 
 from __future__ import annotations
@@ -40,6 +43,9 @@ def to_chroma_where(filters: dict[str, Any]) -> dict | None:
             - platform: str
             - time_start / time_end: datetime
             - favorite_only: bool
+            - author: str
+            - content_kind: text/image/video/mixed
+            - has_image / has_video: bool
             - account_ids: list[str] (stored as comma-separated string in metadata)
             - source_kind: str ("body" | "media" | "comment") 单类型过滤
             - source_kinds: list[str] 多类型过滤（$in）
@@ -56,6 +62,27 @@ def to_chroma_where(filters: dict[str, Any]) -> dict | None:
     platform = filters.get("platform")
     if platform:
         conditions.append({"platform": platform})
+
+    author = str(filters.get("author") or "").strip()
+    if author:
+        conditions.append({"author_name_lower": author.lower()})
+
+    content_kind = str(filters.get("content_kind") or "").strip().lower()
+    if content_kind == "image":
+        conditions.append({"has_image": True})
+    elif content_kind == "video":
+        conditions.append({"has_video": True})
+    elif content_kind == "mixed":
+        conditions.append({"has_image": True})
+        conditions.append({"has_video": True})
+    elif content_kind == "text":
+        conditions.append({"has_image": False})
+        conditions.append({"has_video": False})
+
+    if filters.get("has_image") is not None:
+        conditions.append({"has_image": bool(filters["has_image"])})
+    if filters.get("has_video") is not None:
+        conditions.append({"has_video": bool(filters["has_video"])})
 
     time_start = filters.get("time_start")
     if time_start:

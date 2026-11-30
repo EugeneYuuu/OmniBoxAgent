@@ -115,6 +115,8 @@ async def index_note(
     collection: str | None = None,
     embed_fn: EmbedFn | None = None,
     store: Any | None = None,
+    sparse_store: Any | None = None,
+    entity_store: Any | None = None,
     llm_call: LlmCall | None = None,
     queue: Any | None = None,
 ) -> idx.IndexResult:
@@ -131,7 +133,18 @@ async def index_note(
     """
     cfg = cfg or get_config()
     target = (collection or "").strip() or target_collection_name(cfg)
+    using_default_store = store is None
     store = store if store is not None else ChromaVectorStore(target)
+    sparse_backend = sparse_store
+    entity_backend = entity_store
+    if sparse_backend is None and using_default_store:
+        from omnibox_agent.services.sparse_index import get_sparse_index
+
+        sparse_backend = get_sparse_index()
+    if entity_backend is None and using_default_store:
+        from omnibox_agent.services.entity_index import get_entity_index
+
+        entity_backend = get_entity_index()
 
     result = build_chunks(note, cfg.chunking)
     if result.status != "ok" or not result.chunks:
@@ -161,7 +174,23 @@ async def index_note(
                 res.detail = str(e)
         if res.status == "failed":
             _emit_failure(note, target, res)
-        elif existing:
+        if res.status == "empty" and sparse_backend is not None:
+            from omnibox_agent.services.sparse_index import sync_sparse_note
+
+            sync_sparse_note(note, result, store=sparse_backend)
+        if res.status == "empty" and entity_backend is not None:
+            from omnibox_agent.services.entity_index import sync_entity_note
+
+            sync_entity_note(note, store=entity_backend)
+        if res.status == "empty" and using_default_store:
+            try:
+                from omnibox_agent.services.profile_index import upsert_note_profiles
+
+                upsert_note_profiles(note, result)
+            except Exception as e:
+                log.warning("profile index failed for note=%s: %s",
+                            getattr(note, "id", "?"), e)
+        if res.status == "empty":
             _bump_vector_version(getattr(note, "user_id", ""))
         _track_retry(note, res, queue=queue)
         return res
@@ -228,6 +257,22 @@ async def index_note(
     if res.status == "failed":
         _emit_failure(note, target, res)
     else:
+        if sparse_backend is not None:
+            from omnibox_agent.services.sparse_index import sync_sparse_note
+
+            sync_sparse_note(note, result, store=sparse_backend)
+        if entity_backend is not None:
+            from omnibox_agent.services.entity_index import sync_entity_note
+
+            sync_entity_note(note, store=entity_backend)
+        if using_default_store:
+            try:
+                from omnibox_agent.services.profile_index import upsert_note_profiles
+
+                upsert_note_profiles(note, result)
+            except Exception as e:
+                log.warning("profile index failed for note=%s: %s",
+                            getattr(note, "id", "?"), e)
         _bump_vector_version(getattr(note, "user_id", ""))
     _track_retry(note, res, queue=queue)
     return res

@@ -137,6 +137,17 @@ def reset_collection(name: str | None = None, *, approved: bool = False) -> None
         pass
     _named_collections.pop(target, None)
     _distinct_cache.clear()
+    if not (name or "").strip():
+        try:
+            from omnibox_agent.services.entity_index import get_entity_index
+            from omnibox_agent.services.profile_index import profile_collection_name
+            from omnibox_agent.services.sparse_index import get_sparse_index
+
+            get_sparse_index().clear()
+            get_entity_index().clear()
+            reset_collection(profile_collection_name(), approved=True)
+        except Exception as derived_error:
+            log.warning("Derived index reset failed: %s", derived_error)
     try:
         from omnibox_agent.services.retrieval_cache import bump_vector_version
         bump_vector_version()

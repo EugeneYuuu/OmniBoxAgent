@@ -1,7 +1,8 @@
 """Query Understanding service: LLM-driven query parsing with rule fallback.
 
 Extracts: keywords, intent, time_range, platform, tags, recency flag,
-resolvedQuery (with context), embeddingQuery (clean for vector search).
+resolvedQuery (with context), embeddingQuery (clean for vector search),
+entities, required aspects and a small focused-query plan modeled after Khoj.
 """
 
 import json
@@ -168,6 +169,11 @@ async def _llm_parse(
   "timeRange": {"start": "YYYY-MM-DD", "end": "YYYY-MM-DD"} 或 null,
   "platform": "douyin/kuaishou/xiaohongshu/bilibili/weibo/zhihu/wechat/toutiao" 或 null,
   "tags": ["标签1", "标签2"],
+  "author": "作者/博主/UP主名称" 或 null,
+  "contentKind": "text" | "image" | "video" | "mixed" 或 null,
+  "entities": ["地点/店名/产品/品牌/人物"],
+  "requiredAspects": ["价格", "地址", "口味"],
+  "subqueries": ["互补检索词1", "互补检索词2"],
   "wantClassify": true/false,
   "classifyBy": "platform" | "theme" | "tag" | "type" | "topic" | "content" 或 null,
   "excludePlatform": true/false
@@ -190,6 +196,11 @@ timeRange只在用户明确给出时间范围时才填写（如"最近一周"/"�
 注意：
 - 平台名称统一为英文小写：douyin/kuaishou/xiaohongshu/bilibili/weibo/zhihu/wechat/toutiao
 - embeddingQuery应该是最简洁的关键词组合，不含"帮我找"等请求用语
+- author 只在用户明确提到作者、博主、UP主或账号名时填写，否则 null。
+- contentKind 只在用户明确要求视频、图文、图片或混合内容时填写。
+- entities 抽取问题里需要精确命中的实体名，不得臆造。
+- requiredAspects 抽取用户要求回答覆盖的方面，如价格、地址、营业时间、口味、优缺点、插座。
+- subqueries 生成 1~2 条互补检索词：保留原主题，可补充同义表达和问题方面；不得生成与 embeddingQuery 完全相同的项。
 
 分类偏好（重要）：
 - wantClassify: 用户是否要求对收藏进行"分类/归类/分组/盘点/梳理"（即明确说出分类、归类、分组、盘点、梳理等动作）。
@@ -272,6 +283,25 @@ def _parse_qu_response(content: str, query: str = "") -> QueryUnderstandingResul
         recency = data.get("recency", False)
         platform = data.get("platform")
         tags = data.get("tags", [])
+        author = str(data.get("author") or "").strip() or None
+        content_kind = str(data.get("contentKind") or "").strip().lower() or None
+        if content_kind not in ("text", "image", "video", "mixed"):
+            content_kind = None
+        entities = [
+            str(value).strip()
+            for value in (data.get("entities") or [])
+            if str(value).strip()
+        ][:12]
+        required_aspects = [
+            str(value).strip()
+            for value in (data.get("requiredAspects") or [])
+            if str(value).strip()
+        ][:8]
+        subqueries = [
+            str(value).strip()
+            for value in (data.get("subqueries") or [])
+            if str(value).strip()
+        ][:3]
 
         # Classification preference
         want_classify = bool(data.get("wantClassify", False))
@@ -293,7 +323,7 @@ def _parse_qu_response(content: str, query: str = "") -> QueryUnderstandingResul
             time_start = _parse_date(tr.get("start"))
             time_end = _parse_date(tr.get("end"))
 
-        return QueryUnderstandingResult(
+        result = QueryUnderstandingResult(
             keywords=keywords,
             intent=intent,
             resolved_query=resolved_query,
@@ -303,6 +333,11 @@ def _parse_qu_response(content: str, query: str = "") -> QueryUnderstandingResul
             time_range_end=time_end,
             platform=platform,
             tags=tags,
+            author=author,
+            content_kind=content_kind,
+            entities=entities,
+            required_aspects=required_aspects,
+            subqueries=subqueries,
             want_classify=want_classify,
             classify_by=classify_by,
             exclude_platform=exclude_platform,
@@ -313,6 +348,7 @@ def _parse_qu_response(content: str, query: str = "") -> QueryUnderstandingResul
             or (time_start is not None or time_end is not None)
             or _extract_limit_count(query) is not None,
         )
+        return result
     except (json.JSONDecodeError, KeyError, TypeError) as e:
         log.warning("Failed to parse QU response: %s, content=%s", e, content[:200])
         return None
@@ -370,18 +406,31 @@ def _rule_parse(query: str) -> QueryUnderstandingResult:
     platform = _detect_platform(query)
     tags = _detect_tags(query)
     keywords = _extract_keywords(query)
+    author = _detect_author(query)
+    content_kind = _detect_content_kind(query)
+    required_aspects = _detect_required_aspects(query)
+    embedding_query = _clean_for_embedding(query)
+    # Generic keyword tokens are not entities. Entity extraction is trusted only
+    # when the LLM explicitly returns entities; otherwise exact retrieval stays
+    # on the FTS lane.
+    entities: list[str] = []
     want_classify, classify_by, exclude_platform = _detect_classify(query)
 
     return QueryUnderstandingResult(
         keywords=keywords,
         intent=intent,
         resolved_query=query,
-        embedding_query=_clean_for_embedding(query),
+        embedding_query=embedding_query,
         recency=recency,
         time_range_start=time_start,
         time_range_end=time_end,
         platform=platform,
         tags=tags,
+        author=author,
+        content_kind=content_kind,
+        entities=entities,
+        required_aspects=required_aspects,
+        subqueries=[],
         want_classify=want_classify,
         classify_by=classify_by,
         exclude_platform=exclude_platform,
@@ -529,6 +578,45 @@ def _detect_platform(query: str) -> str | None:
         if name in query.lower():
             return code
     return None
+
+
+def _detect_author(query: str) -> str | None:
+    """Extract an explicitly named creator; avoid guessing from ordinary prose."""
+    match = re.search(
+        r"(?:作者|博主|up主|UP主|账号)\s*(?:是|叫|[:：])?\s*([\w\u4e00-\u9fff.-]{1,30})",
+        query,
+    )
+    if not match:
+        return None
+    value = match.group(1).strip("，。！？、,.!? ")
+    return value or None
+
+
+def _detect_content_kind(query: str) -> str | None:
+    has_video = bool(re.search(r"视频|短视频|vlog|Vlog|VLOG", query))
+    has_image = bool(re.search(r"图文|图片|照片|图集", query))
+    if has_video and has_image:
+        return "mixed"
+    if has_video:
+        return "video"
+    if has_image:
+        return "image"
+    return None
+
+
+def _detect_required_aspects(query: str) -> list[str]:
+    """Extract answer aspects from common saved-content questions."""
+    groups = {
+        "价格": r"多少钱|价格|价位|收费|花费|预算|人均",
+        "地址": r"地址|在哪|位置|哪里|路线|怎么去",
+        "营业时间": r"营业|几点|开门|关门|时间",
+        "口味": r"口味|好吃|味道|口感|好喝",
+        "优缺点": r"优缺点|优点|缺点|避坑|值得",
+        "环境": r"环境|安静|氛围|装修",
+        "设施": r"插座|停车|WiFi|wifi|座位|工位",
+        "作者": r"谁|作者|博主|UP主|up主",
+    }
+    return [name for name, pattern in groups.items() if re.search(pattern, query)]
 
 
 _CLASSIFY_VERBS = re.compile(r"分类|归类|分组|盘点|梳理|整理")

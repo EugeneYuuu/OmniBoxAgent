@@ -181,6 +181,19 @@ async def health():
         from omnibox_agent.api.lifecycle import get_harness
         harness = get_harness()
         health_data = await harness.health_check()
+        try:
+            from omnibox_agent.services.entity_index import get_entity_index
+            from omnibox_agent.services.profile_index import ensure_profile_collection
+            from omnibox_agent.services.sparse_index import get_sparse_index
+
+            health_data["retrieval_indexes"] = {
+                "sparse": get_sparse_index().stats(),
+                "entities": get_entity_index().stats(),
+                "profiles": int(ensure_profile_collection().count()),
+            }
+        except Exception as index_error:
+            health_data["retrieval_indexes"] = {"status": "error",
+                                                "detail": str(index_error)}
         return health_data
     except Exception as e:
         return JSONResponse(

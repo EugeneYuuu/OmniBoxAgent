@@ -41,7 +41,7 @@ from omnibox_agent.core.config import get_config
 log = logging.getLogger(__name__)
 
 # 检索结果结构版本：载荷形状变化时递增（旧缓存因 key 变化自然失效）
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 
 # 向量版本 = (全局 epoch, 分用户计数)：带属主的写入只失效该用户（防雪崩），
 # 无主/集合级变更升 epoch 失效全部。

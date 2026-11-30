@@ -616,6 +616,15 @@ _INTENT_TOOL: dict[str, Any] = {
                     "description": "douyin/kuaishou/xiaohongshu/bilibili/weibo/zhihu/wechat/toutiao 或 null",
                 },
                 "tags": {"type": "array", "items": {"type": "string"}},
+                "author": {"type": ["string", "null"], "description": "明确提到的作者/博主/UP主"},
+                "content_kind": {
+                    "type": ["string", "null"],
+                    "enum": ["text", "image", "video", "mixed", None],
+                    "description": "用户明确要求的内容类型",
+                },
+                "entities": {"type": "array", "items": {"type": "string"}},
+                "required_aspects": {"type": "array", "items": {"type": "string"}},
+                "subqueries": {"type": "array", "items": {"type": "string"}},
                 "explicit_limit": {"type": "boolean", "description": "是否明确有界查询(计数/时间窗/指定条数)"},
                 "limit_count": {"type": ["integer", "null"], "description": "用户显式指定条数，未指定为 null"},
                 "want_classify": {"type": "boolean", "description": "用户是否要求分类/盘点/梳理收藏"},
@@ -695,6 +704,11 @@ _L3_SYSTEM_PROMPT = """你是 用户收藏内容知识库智能助手 的统一�
 - time_range_start/end：仅当用户明确给出时间范围（最近一周/上个月/今天/昨天）时填 YYYY-MM-DD，否则 null。相对时间必须按当前日期换算成绝对日期。
 - platform：douyin/kuaishou/xiaohongshu/bilibili/weibo/zhihu/wechat/toutiao 或 null。
 - tags：用户指定标签数组。
+- author：仅当用户明确提到作者、博主、UP主或账号名时填写，否则 null。
+- content_kind：仅在用户明确要求视频、图文、图片或混合内容时填写。
+- entities：问题中需要精确命中的地点、店名、产品、品牌、人物；不得臆造。
+- required_aspects：问题要求回答覆盖的方面，如价格、地址、营业时间、口味、优缺点、插座。
+- subqueries：1~2 条互补检索词，补充同义表达或问题方面，不得与 embedding_query 完全相同。
 - explicit_limit：明确有界查询（计数/时间窗/指定条数）为 true，聚合/总结类为 false。
 - limit_count：用户显式指定条数（如「给我10条」），未指定为 null。
 - want_classify / classify_by / exclude_platform：用户是否要求分类/盘点，及其维度（theme/tag/type/platform/topic/content），exclude_platform=true 时 classify_by 留 null。
@@ -811,12 +825,33 @@ def _parse_l3_data(data: dict, query: str) -> UnifiedIntentResult:
         time_range_end=end,
         platform=data.get("platform"),
         tags=list(data.get("tags") or []) or [],
+        author=str(data.get("author") or "").strip() or None,
+        content_kind=(
+            str(data.get("content_kind") or "").strip().lower() or None
+        ),
+        entities=[
+            str(value).strip()
+            for value in (data.get("entities") or [])
+            if str(value).strip()
+        ][:12],
+        required_aspects=[
+            str(value).strip()
+            for value in (data.get("required_aspects") or [])
+            if str(value).strip()
+        ][:8],
+        subqueries=[
+            str(value).strip()
+            for value in (data.get("subqueries") or [])
+            if str(value).strip()
+        ][:3],
         explicit_limit=bool(data.get("explicit_limit", False)),
         limit_count=limit_count,
         want_classify=bool(data.get("want_classify", False)),
         classify_by=classify_by,
         exclude_platform=exclude_platform,
     )
+    if slots.content_kind not in ("text", "image", "video", "mixed"):
+        slots.content_kind = None
 
     # 确定性后置覆盖（对齐 parse_query 行为，防 LLM 漏填时间窗 / 误判 recency）：
     # 1) 查询含显式时间表达 → 一律以规则精确换算的窗口为准。
@@ -919,7 +954,9 @@ async def _call_l3(query: str, history: list[dict]) -> UnifiedIntentResult | Non
             '"needs_resolution":false,"needs_retrieval":true,"task_complexity":"single|multi",'
             '"resolved_query":"","intent":"search_and_summarize|exist_check|count|general_list",'
             '"keywords":[],"embedding_query":"","recency":false,"time_range_start":null,'
-            '"time_range_end":null,"platform":null,"tags":[],"explicit_limit":false,'
+            '"time_range_end":null,"platform":null,"tags":[],"author":null,'
+            '"content_kind":null,"entities":[],"required_aspects":[],"subqueries":[],'
+            '"explicit_limit":false,'
             '"limit_count":null,"want_classify":false,"classify_by":null,'
             '"exclude_platform":false,"comment":"","candidates":[]}'
         )

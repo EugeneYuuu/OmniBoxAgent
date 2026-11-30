@@ -192,6 +192,7 @@ DECISION_SYSTEM = (
     "问题需求 → 动作映射：\n"
     "- 需要计数（多少条/几个）→ tool: count_search；\n"
     "- 需要按平台过滤（B站/小红书/抖音等）→ tool: filtered_search(platform=...)；\n"
+    "- 需要按作者或内容类型过滤（视频/图文/某博主）→ tool: filtered_search(author?/content_kind?)；\n"
     "- 需要按时间范围/时间排序 → tool: temporal_search 或 filtered_search(time_range=...)；\n"
     "- 需要以某条内容扩展相似内容 → tool: expand_related(anchor_content_id=...)；\n"
     "- 需要其他主题角度的更多候选 → search(改写后的检索词)；\n"
@@ -404,6 +405,9 @@ def build_qa_decision_context(
     facts_txt = json.dumps(state.facts, ensure_ascii=False)[:500] if state.facts else "[]"
 
     budget_lines: list[str] = []
+    aspects = list(getattr(state.original_qu, "required_aspects", None) or [])
+    if aspects:
+        budget_lines.append("问题要求覆盖的方面：" + "、".join(aspects[:8]))
     budget = state.tool_budget
     if budget is not None:
         budget_lines.append(f"剩余工具预算：{budget.remaining()} 次调用")

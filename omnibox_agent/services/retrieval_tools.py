@@ -97,6 +97,8 @@ def _effective_filters(qu: Any, request_input: dict | None) -> dict:
         "time_end": _iso(getattr(qu, "time_range_end", None)),
         "favorite_only": bool(ri.get("favorite_only", True)),
         "tags": sorted(str(t) for t in (getattr(qu, "tags", None) or [])),
+        "author": getattr(qu, "author", None),
+        "content_kind": getattr(qu, "content_kind", None),
     }
 
 
@@ -211,6 +213,15 @@ async def _exec_comment_search(args: dict, context: dict | None) -> str:
     platform = getattr(qu, "platform", None)
     ri = c.get("request_input") or {}
     favorite_only = bool(ri.get("favorite_only", True))
+    filters = {
+        "user_id": user_id,
+        "platform": platform,
+        "time_start": getattr(qu, "time_range_start", None),
+        "time_end": getattr(qu, "time_range_end", None),
+        "author": getattr(qu, "author", None),
+        "content_kind": getattr(qu, "content_kind", None),
+        "source_kinds": ["comment"],
+    }
     try:
         results = await run_blocking(
             vector_search,
@@ -219,6 +230,7 @@ async def _exec_comment_search(args: dict, context: dict | None) -> str:
             time_end=getattr(qu, "time_range_end", None),
             platform=platform, favorite_only=favorite_only,
             source_kinds=["comment"],
+            filters=filters,
         )
     except Exception as e:  # noqa: BLE001 —— 检索失败 → isError 反馈
         c["sink"] = {"type": "error", "message": f"comment_search 执行失败：{str(e)[:200]}"}
@@ -266,6 +278,8 @@ async def _exec_filtered_search(args: dict, context: dict | None) -> str:
         "time_start": args.get("time_start"),
         "time_end": args.get("time_end"),
         "tags": args.get("tags"),
+        "author": args.get("author"),
+        "content_kind": args.get("content_kind"),
     }, base_qu)                                    # 只收紧（§18）
     canonical = {"query": query, **sanitized}
     qu = _apply_patch(_inherit_qu(base_qu, query), sanitized)
@@ -324,6 +338,8 @@ async def _exec_count_search(args: dict, context: dict | None) -> str:
         "platform": args.get("platform"),
         "time_start": args.get("time_start"),
         "time_end": args.get("time_end"),
+        "author": args.get("author"),
+        "content_kind": args.get("content_kind"),
     }, base_qu)                                    # 只收紧（§18）
     # 计数过滤 = base QU 范围 ∩ patch（QU 语义：patch 只收紧）
     qu = _apply_patch(base_qu, sanitized)
@@ -332,6 +348,8 @@ async def _exec_count_search(args: dict, context: dict | None) -> str:
         "platform": getattr(qu, "platform", None),
         "time_start": _iso(getattr(qu, "time_range_start", None)),
         "time_end": _iso(getattr(qu, "time_range_end", None)),
+        "author": getattr(qu, "author", None),
+        "content_kind": getattr(qu, "content_kind", None),
     }
     hit = _cache_lookup(c, "count_search", canonical, qu)
     if hit is not None:
@@ -347,6 +365,8 @@ async def _exec_count_search(args: dict, context: dict | None) -> str:
         platform=getattr(qu, "platform", None),
         favorite_only=bool((c.get("request_input") or {}).get("favorite_only", True)),
         keywords=list(getattr(qu, "keywords", []) or []),
+        author=getattr(qu, "author", None),
+        content_kind=getattr(qu, "content_kind", None),
     )
     if not result.ok:
         raise RuntimeError(f"count unavailable: {result.error}")
@@ -359,6 +379,8 @@ async def _exec_count_search(args: dict, context: dict | None) -> str:
             "time_start": _iso(getattr(qu, "time_range_start", None)),
             "time_end": _iso(getattr(qu, "time_range_end", None)),
             "keywords": list(getattr(qu, "keywords", []) or []),
+            "author": getattr(qu, "author", None),
+            "content_kind": getattr(qu, "content_kind", None),
         },
         "total_count": int(total),
     }
@@ -506,11 +528,17 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                                                "recent_90_days/recent_365_days）"},
                 "tags": {"type": "array", "items": {"type": "string"},
                           "description": "标签（软加权，非硬过滤）"},
+                "author": {"type": "string", "description": "作者/博主名称"},
+                "content_kind": {
+                    "type": "string",
+                    "enum": ["text", "image", "video", "mixed"],
+                    "description": "内容类型",
+                },
             },
             "required": ["query"],
         },
-        "prompt": "filtered_search(query, platform?, time_range?, tags?)："
-                  "按平台/时间收紧过滤检索",
+        "prompt": "filtered_search(query, platform?, time_range?, tags?, author?, content_kind?)："
+                  "按平台/时间/作者/内容类型收紧过滤检索",
     },
     "temporal_search": {
         "executor": _exec_temporal_search,
@@ -546,9 +574,15 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                                 "description": "起始日期（YYYY-MM-DD）"},
                 "time_end": {"type": "string",
                               "description": "结束日期（YYYY-MM-DD）"},
+                "author": {"type": "string", "description": "作者/博主名称"},
+                "content_kind": {
+                    "type": "string",
+                    "enum": ["text", "image", "video", "mixed"],
+                    "description": "内容类型",
+                },
             },
         },
-        "prompt": "count_search(query?, platform?, time_range?)："
+        "prompt": "count_search(query?, platform?, time_range?, author?, content_kind?)："
                   "统计符合条件的收藏数量",
     },
     "expand_related": {

@@ -79,11 +79,13 @@ def prune_orphan_notes(
     targets = sorted(orphans)
     failed_batches = 0
     deleted = 0
+    deleted_ids: list[str] = []
     for i in range(0, len(targets), 500):
         batch = targets[i : i + 500]
         remaining = delete_notes(batch, collection=collection)
         if remaining == 0:
             deleted += len(batch)
+            deleted_ids.extend(batch)
         else:
             failed_batches += 1
             log.warning(
@@ -92,6 +94,13 @@ def prune_orphan_notes(
             )
     stats["deleted"] = deleted
     stats["failed_batches"] = failed_batches
+    from omnibox_agent.services.sparse_index import delete_sparse_by_note_ids
+    from omnibox_agent.services.entity_index import delete_entity_by_note_ids
+    from omnibox_agent.services.profile_index import delete_note_profiles
+
+    stats["sparse_deleted"] = delete_sparse_by_note_ids(deleted_ids)
+    stats["entities_deleted"] = delete_entity_by_note_ids(deleted_ids)
+    stats["profiles_deleted"] = delete_note_profiles(deleted_ids)
     log.warning(
         "pruned %d/%d orphan notes from index (failed batches=%d)",
         deleted, len(targets), failed_batches,
@@ -155,3 +164,89 @@ async def backfill_missing_notes(
             await asyncio.sleep(sleep_s)
     log.warning("backfill missing notes done: %s", stats)
     return stats
+
+
+async def reconcile_derived_indexes(
+    *,
+    limit: int = 0,
+    sleep_s: float = 0.0,
+) -> dict[str, Any]:
+    """Repair sparse/entity/profile indexes from authoritative MySQL rows.
+
+    The vector collection remains the source of truth for chunk coverage; this
+    reconciliation only repairs the newer derived indexes and removes entries
+    whose source note no longer exists.
+    """
+    import asyncio
+
+    from omnibox_agent.chunking import build_chunks
+    from omnibox_agent.core.config import get_config
+    from omnibox_agent.services.entity_index import get_entity_index
+    from omnibox_agent.services.note_loader import load_notes_for_user
+    from omnibox_agent.services.profile_index import (
+        delete_note_profiles,
+        profile_note_ids,
+        upsert_note_profiles,
+    )
+    from omnibox_agent.services.retrieval_store import get_account_ids
+    from omnibox_agent.services.sparse_index import get_sparse_index
+    from omnibox_agent.services.vector_sync import get_all_user_ids
+
+    cfg = get_config()
+    sparse = get_sparse_index()
+    entities = get_entity_index()
+    notes = []
+    for user_id in get_all_user_ids():
+        notes.extend(load_notes_for_user(user_id, get_account_ids(user_id)))
+    valid = {str(note.id) for note in notes}
+    if limit and limit > 0:
+        notes = notes[:limit]
+
+    sparse_existing = sparse.note_ids()
+    entity_existing = entities.note_ids()
+    profile_existing = profile_note_ids()
+    sparse_orphans = sparse_existing - valid
+    entity_orphans = entity_existing - valid
+    profile_orphans = profile_existing - valid
+    if sparse_orphans:
+        from omnibox_agent.services.sparse_index import delete_sparse_by_note_ids
+
+        delete_sparse_by_note_ids(sparse_orphans)
+    if entity_orphans:
+        from omnibox_agent.services.entity_index import delete_entity_by_note_ids
+
+        delete_entity_by_note_ids(entity_orphans)
+    if profile_orphans:
+        delete_note_profiles(sorted(profile_orphans))
+
+    repaired = 0
+    profile_failed = 0
+    for note in notes:
+        note_id = str(note.id)
+        if (note_id in sparse_existing
+                and note_id in entity_existing
+                and note_id in profile_existing):
+            continue
+        result = build_chunks(note, cfg.chunking)
+        sparse.upsert_note(note, result)
+        entities.upsert_note(note)
+        try:
+            upsert_note_profiles(note, result)
+        except Exception as exc:  # noqa: BLE001 - isolate one bad note
+            profile_failed += 1
+            log.warning("profile reconcile failed for note=%s: %s", note_id, exc)
+        repaired += 1
+        if sleep_s:
+            await asyncio.sleep(sleep_s)
+
+    from omnibox_agent.services.retrieval_cache import bump_vector_version
+
+    bump_vector_version()
+    return {
+        "valid_notes": len(valid),
+        "sparse_orphans": len(sparse_orphans),
+        "entity_orphans": len(entity_orphans),
+        "profile_orphans": len(profile_orphans),
+        "profile_failed": profile_failed,
+        "repaired": repaired,
+    }

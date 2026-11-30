@@ -26,7 +26,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -63,7 +62,9 @@ class QueryPlan:
 # ── filters_patch 只收紧校验（§15 校验表） ──────────────────────────────
 
 # filters_patch 闭集：未列出的维度一律丢弃（§5.3 同口径的闭集原则）
-_PATCH_KEYS = ("platform", "time_start", "time_end", "tags")
+_PATCH_KEYS = (
+    "platform", "time_start", "time_end", "tags", "author", "content_kind",
+)
 
 
 def _normalize_platform(value: Any) -> str | None:
@@ -140,6 +141,14 @@ def sanitize_filters_patch(
     elif isinstance(tags, str) and tags.strip():
         out["tags"] = [tags.strip()]
 
+    author = str(patch.get("author") or "").strip()
+    if author:
+        out["author"] = author
+
+    content_kind = str(patch.get("content_kind") or "").strip().lower()
+    if content_kind in ("text", "image", "video", "mixed"):
+        out["content_kind"] = content_kind
+
     return {k: v for k, v in out.items() if k in _PATCH_KEYS}
 
 
@@ -166,6 +175,10 @@ def _apply_filters_patch(
             if t not in merged:
                 merged.append(t)
         update["tags"] = merged
+    if patch.get("author"):
+        update["author"] = patch["author"]
+    if patch.get("content_kind"):
+        update["content_kind"] = patch["content_kind"]
     return qu.model_copy(update=update) if update else qu
 
 
@@ -200,28 +213,40 @@ def merge_candidate_pools(pools: list[list[dict]]) -> list[dict]:
             rep = merged.get(cid)
             if rep is None:
                 it.setdefault("_loop_round", 0)
+                it.setdefault("_query_scores", [float(it.get("rrf_score") or 0.0)])
                 merged[cid] = it
                 continue
             rep.setdefault("_pool_ranks", []).extend(it.get("_pool_ranks") or [])
+            rep.setdefault("_query_scores", []).append(
+                float(it.get("rrf_score") or 0.0))
             if rep.get("is_comment_match") and not it.get("is_comment_match"):
                 # 主命中代表优先于评论命中（同一内容两通道都命中时保留主命中）
                 ranks = list(rep.get("_pool_ranks") or [])
+                scores = list(rep.get("_query_scores") or [])
                 it.setdefault("_loop_round", rep.get("_loop_round", 0))
                 it["_pool_ranks"] = ranks
+                it["_query_scores"] = scores
                 merged[cid] = it
     return list(merged.values())
 
 
 def _apply_unified_rrf_order(items: list[dict], rrf_k: int) -> list[dict]:
-    """统一 RRF 口径排序（§5.3 首选路径，非精排）。
+    """Merge query pools without discarding per-channel weighted RRF.
 
-    丢弃各池内的加权 rrf_score，以合并集记录的池内名次重算统一
-    `Σ 1/(k + rank + 1)`——所有候选共享同一排名空间，跨池可比
-    （小池头部不得借池内相对分反超）。DAG variant pool 直接消费该顺序
-    （背景池取前 N 条）；QA / resume 路线由收口层重算（同一公式，幂等）。
-    mains 在前、comments 附尾（§4 评论不变量）。无精排、零额外调用。
+    ``retrieve_candidates`` has already applied vector/sparse/entity/graph/
+    profile weights inside each pool. Summing those weighted contributions
+    across focused queries follows Onyx's weighted reciprocal-rank fusion:
+    a candidate found by several query lanes accumulates evidence, while an
+    entity-only rank-0 hit does not get rewritten to the same score as a
+    vector rank-0 hit.
+
+    ``_pool_ranks`` remains a fallback for externally constructed items that
+    do not carry ``_query_scores``.
     """
     def _score(it: dict) -> float:
+        weighted = it.get("_query_scores") or []
+        if weighted:
+            return sum(float(value or 0.0) for value in weighted)
         return sum(1.0 / (rrf_k + r + 1) for r in (it.get("_pool_ranks") or []))
 
     for it in items:
@@ -240,11 +265,11 @@ async def retrieve_many(
     request_input: dict,
     retrieval_cfg: Any = None,
 ) -> CandidatePool:
-    """并行多查询候选召回（§15）：返回未收口候选池，无 rerank / 无 fit_budget。
+    """多查询候选召回（§15）：返回未收口候选池，无 rerank / 无 fit_budget。
 
-    单池失败（含 ExecutorBusyError）不影响其他池（验收 #4）——异常池记
-    warning 后按空池处理；全部失败时返回空池（质量门自然命中，交由 P0
-    循环兜底）。
+    多查询共享一次 batch embedding 和一个 Ask executor ticket。池间执行
+    顺序化，避免单请求抢占多个 ticket；单池失败按空池处理，全部失败时返回
+    空池，交由后续有界补检。
     """
     from omnibox_agent.agent.loop import run_blocking
     from omnibox_agent.services.ask_orchestrator import retrieve_candidates
@@ -268,37 +293,88 @@ async def retrieve_many(
     ordered = sorted(
         enumerate(subqueries), key=lambda p: (int(getattr(p[1], "priority", 1)), p[0]))
 
-    async def _recall_one(sq) -> list[dict]:
-        try:
-            qu = _inherit_qu(base_qu, sq.query)
-            qu = _apply_filters_patch(qu, getattr(sq, "filters_patch", None) or {})
-            # 剥离会话指代消解键：子查询词已继承 perception 的消解语义，
-            # 不剥离会让 retrieve_candidates 用旧消解词覆盖子查询词
-            ri = {**(request_input or {}), "query": sq.query}
-            ri.pop("_conv_resolved_query", None)
-            pool = await run_blocking(
-                retrieve_candidates,
-                qu, account_ids, ri,
-                retrieval_cfg,
-            )
-            return list(pool.items or [])
-        except Exception as e:  # noqa: BLE001 —— 单池失败不影响其他池（#4）
-            log.warning("retrieve_many subquery '%s' failed (empty pool): %s",
-                        str(getattr(sq, "query", ""))[:60], e)
-            return []
+    def _recall_all() -> tuple[list[list[dict]], list[CandidatePool]]:
+        """Execute the plan in one Ask ticket.
 
-    pools = await asyncio.gather(*[_recall_one(sq) for _, sq in ordered])
+        Query embeddings are batched once. Retrieval itself is sequential inside
+        the worker so one request cannot consume several executor tickets.
+        """
+        from omnibox_agent.services.embedding_service import embed_texts
+
+        queries = [str(getattr(sq, "query", "") or "") for _, sq in ordered]
+        embeddings: list[list[float] | None] = [None] * len(queries)
+        try:
+            batch = embed_texts(queries)
+            if batch and len(batch) == len(queries):
+                embeddings = list(batch)
+        except Exception as e:  # noqa: BLE001
+            log.warning("retrieve_many batch embedding failed: %s", e)
+
+        pools: list[list[dict]] = []
+        meta_pools: list[CandidatePool] = []
+        for index, (_, sq) in enumerate(ordered):
+            try:
+                qu = _inherit_qu(base_qu, sq.query)
+                qu = _apply_filters_patch(
+                    qu, getattr(sq, "filters_patch", None) or {})
+                # 会话消解词已继承到 perception；保留子查询自身词面。
+                ri = {**(request_input or {}), "query": sq.query}
+                ri.pop("_conv_resolved_query", None)
+                pool = retrieve_candidates(
+                    qu,
+                    account_ids,
+                    ri,
+                    retrieval_cfg,
+                    query_emb_override=embeddings[index],
+                )
+                pools.append(list(pool.items or []))
+                meta_pools.append(pool)
+            except Exception as e:  # noqa: BLE001
+                log.warning("retrieve_many subquery '%s' failed (empty pool): %s",
+                            str(getattr(sq, "query", ""))[:60], e)
+                pools.append([])
+                meta_pools.append(CandidatePool())
+        return pools, meta_pools
+
+    pools, meta_pools = await run_blocking(_recall_all)
     items = _apply_unified_rrf_order(
         merge_candidate_pools(pools), int(retrieval_cfg.rrf_k))
 
     log.info("retrieve_many: %d subqueries → %d merged unique candidates",
              len(subqueries), len(items))
+    primary_meta = meta_pools[0].recall_meta if meta_pools else {}
+    vec_ids: set[str] = set()
+    bm25_ids: set[str] = set()
+    entity_ids: set[str] = set()
+    graph_ids: set[str] = set()
+    profile_ids: set[str] = set()
+    baseline_rrf: dict[str, float] = {}
+    for pool in meta_pools:
+        vec_ids.update(str(x) for x in (pool.recall_meta.get("vec_ids") or []))
+        bm25_ids.update(str(x) for x in (pool.recall_meta.get("bm25_ids") or []))
+        entity_ids.update(str(x) for x in (pool.recall_meta.get("entity_ids") or []))
+        graph_ids.update(str(x) for x in (pool.recall_meta.get("graph_ids") or []))
+        profile_ids.update(str(x) for x in (pool.recall_meta.get("profile_ids") or []))
+        baseline_rrf.update({
+            str(key): float(value)
+            for key, value in (pool.recall_meta.get("baseline_rrf") or {}).items()
+        })
     return CandidatePool(items=items, recall_meta={
         "search_query": base_qu.embedding_query
         or base_qu.resolved_query or "",
-        "eff_top_n": _base_eff_top_n(base_qu, retrieval_cfg),
-        "time_listing": False,
-        "total_count": len(items),
-        "limit_count": getattr(base_qu, "limit_count", None),
+        "eff_top_n": primary_meta.get(
+            "eff_top_n", _base_eff_top_n(base_qu, retrieval_cfg)),
+        "time_listing": bool(primary_meta.get("time_listing", False)),
+        "total_count": int(primary_meta.get("total_count", len(items)) or 0),
+        "limit_count": primary_meta.get(
+            "limit_count", getattr(base_qu, "limit_count", None)),
+        "vec_ids": vec_ids,
+        "bm25_ids": bm25_ids,
+        "entity_ids": entity_ids,
+        "graph_ids": graph_ids,
+        "profile_ids": profile_ids,
+        "baseline_rrf": baseline_rrf,
+        "applied_filters": primary_meta.get("applied_filters") or {},
+        "filtered_listing": bool(primary_meta.get("filtered_listing", False)),
         "subqueries": [str(getattr(sq, "query", "")) for sq in subqueries],
     })

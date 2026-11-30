@@ -25,6 +25,7 @@ class ImageRef:
     status: MediaStatus = MediaStatus.PENDING
     cdn_hash: str = ""
     parsed_text: str = ""
+    is_cover: bool = False
 
     def mark_parsed(self, text: str):
         self.status = MediaStatus.PARSED
@@ -90,6 +91,10 @@ class NoteRecord:
     def has_unparsed_images(self) -> bool:
         """Check if any images are still pending (for query-time on-demand parse)."""
         return any(img.status == MediaStatus.PENDING for img in self.images)
+
+    def has_content_images(self) -> bool:
+        """Whether the note has real image attachments, excluding cover fallback."""
+        return any(not getattr(img, "is_cover", False) for img in self.images)
 
     def unparsed_images(self) -> list[ImageRef]:
         """Get all pending images."""

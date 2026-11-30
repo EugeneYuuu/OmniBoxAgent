@@ -69,20 +69,36 @@ L4 插件底座   MCP 工具 · SKILL 技能 · 记忆管理 · 后台任务  + 
 检索不是「一次性召回」，而是一个有界、可自主补搜的 Agent 循环。三条路线（QA / DAG / resume）共用同一条管线：**候选层 → 循环门 → 有界补检 → 收口层**。
 
 ```
-候选层     只召回：多路召回融合 + 标签加权 + 新鲜度衰减 + 记忆偏好加权，不加载详情、不精排、不截断
+候选层     只召回：向量 + FTS5 稀疏 + 实体 + 图 + note-profile 多路融合；
+           标签加权/新鲜度衰减/记忆偏好；不加载详情、不精排、不截断
    ↓
 循环门     只拦结构性例外（计数 / 时间列举 / 已降级直出），语义类一律放行进循环
    ↓
 有界补检   决策模型（小模型优先）判是否补搜 → stop / search / tool / batch，次数与时长双封顶
    ↓
-收口层     去重 → 全局精排（组合分）→ 记忆微调 → 动态 topk → 加载详情 → 预算收口
+收口层     去重 → 全局精排（组合分）→ aspect coverage/MMR →
+           记忆微调 → 动态 topk → 加载详情 → 预算收口
 ```
 
 关键设计（不变量红线）：
 
 - 候选层只召回不收口；全局精排、详情 SQL、token 预算各做**且仅做一次**。
+- Query Understanding 为语义问题生成 1～3 条互补查询，首轮一次批量
+  embedding；整个计划只占一个 Ask executor ticket。
+- BM25 使用 `data/retrieval_fts.db` 的 SQLite FTS5 持久索引，不再按查询
+  扫描并重新分词租户全部文档。
+- 实体、实体图扩展和 note-profile 向量均为独立派生索引；详情与正文仍从
+  Chroma parent 展开和 MySQL 详情回取。
+- 启动时会检测空 chunk 集合和陈旧派生索引，在后台从 MySQL 自动回填；
+  请求级 `retrieval_warning` 会标记索引缺失、陈旧或全通道不可用。
 - 组合分定序 = 融合分 × 精排分（云端 `bge-reranker-v2-m3`），不可用则保序兜底重算 RRF。
 - 补检结果去重并入候选池，跨轮按 content_id 去重、共享排名空间。
+
+部署或重建派生索引：
+
+```bash
+python scripts/rebuild_retrieval_indexes.py --yes
+```
 
 ## 记忆管理
 

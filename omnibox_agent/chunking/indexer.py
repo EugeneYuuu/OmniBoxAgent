@@ -168,12 +168,17 @@ def build_metadata(
         "platform_name": str(getattr(note, "platform_name", "") or ""),
         "title": str(getattr(note, "title", "") or "")[:200],
         "author_name": str(getattr(note, "author_name", "") or ""),
+        "author_name_lower": str(getattr(note, "author_name", "") or "").lower(),
         "cover_url": str(getattr(note, "cover_url", "") or ""),
         "original_url": str(getattr(note, "original_url", "") or ""),
         "collected_at": str(getattr(note, "collected_at", "") or ""),
         "collected_ts": _parse_collected_ts(str(getattr(note, "collected_at", "") or "")),
         "tags": str(getattr(note, "tags", "") or ""),
-        "has_image": bool(getattr(note, "images", []) or []),
+        "has_image": (
+            note.has_content_images()
+            if callable(getattr(note, "has_content_images", None))
+            else bool(getattr(note, "images", []) or [])
+        ),
         "has_video": bool(getattr(note, "videos", []) or []),
         "chunk_id": chunk.chunk_id,
         "parent_id": chunk.parent_id,

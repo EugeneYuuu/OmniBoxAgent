@@ -88,6 +88,7 @@ def load_note_by_id(note_id: str | int) -> NoteRecord | None:
                 url=cover_url,
                 note_id=str(note_id),
                 cdn_hash=_compute_cdn_hash(cover_url),
+                is_cover=True,
             ))
 
         videos = []
@@ -198,6 +199,7 @@ def load_notes_for_user(user_id: str, account_ids: list[str]) -> list[NoteRecord
                     url=cover_url,
                     note_id=note_id,
                     cdn_hash=_compute_cdn_hash(cover_url),
+                    is_cover=True,
                 ))
 
             videos = []

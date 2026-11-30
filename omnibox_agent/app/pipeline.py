@@ -433,6 +433,12 @@ async def stream_qa_pipeline(
         metadata["response_budget"] = _runtime.snapshot()
     if ctx.metrics.get("retrieval_filters"):
         metadata["retrieval_filters"] = ctx.metrics["retrieval_filters"]
+    if ctx.metrics.get("retrieval_plan"):
+        metadata["retrieval_plan"] = ctx.metrics["retrieval_plan"]
+    if ctx.metrics.get("retrieval_channels"):
+        metadata["retrieval_channels"] = ctx.metrics["retrieval_channels"]
+    if ctx.metrics.get("retrieval_warning"):
+        metadata["retrieval_warning"] = ctx.metrics["retrieval_warning"]
     _add_guard_metadata(metadata, guard)
     if rs_qa.total_chars:
         metadata["reasoning_chars"] = rs_qa.total_chars
@@ -779,6 +785,8 @@ async def stream_conversation_pipeline(
     system_prompt = (
         "你是 用户收藏内容知识库的智能助手。用户刚才的问题是询问**当前会话里之前的内容**"
         "（含回顾、复述、总结上文、编号/指代回指等）。\n"
+        "会话历史只代表当时说过的内容，不能据此断言相关条目当前仍在收藏库；"
+        "判断当前收藏状态时必须依据本轮条目详情。\n"
     )
 
     from omnibox_agent.services.message_pipeline import (
@@ -1289,6 +1297,7 @@ async def _simple_resume(
     top_items = resume_context.get("top_items") or []
     content_map = resume_context.get("content_map") or {}
     content_map = {int(k): v for k, v in content_map.items()}
+    account_ids = request_input.get("account_ids") or ctx.input.get("account_ids") or []
     qu_dict = resume_context.get("qu") or {}
 
     qu_complete = "platform" in qu_dict
@@ -1318,6 +1327,11 @@ async def _simple_resume(
             time_range_end=_parse_dt(qu_dict.get("time_range_end")),
             platform=qu_dict.get("platform"),
             tags=list(qu_dict.get("tags") or []),
+            author=qu_dict.get("author"),
+            content_kind=qu_dict.get("content_kind"),
+            entities=list(qu_dict.get("entities") or []),
+            required_aspects=list(qu_dict.get("required_aspects") or []),
+            subqueries=list(qu_dict.get("subqueries") or []),
             explicit_limit=bool(qu_dict.get("explicit_limit", False)),
             limit_count=qu_dict.get("limit_count"),
             want_classify=bool(qu_dict.get("want_classify", False)),
@@ -1327,10 +1341,46 @@ async def _simple_resume(
     else:
         qu_result = QueryUnderstandingResult(
             resolved_query=qu_dict.get("resolved_query", "") or query,
+            author=qu_dict.get("author"),
+            content_kind=qu_dict.get("content_kind"),
+            entities=list(qu_dict.get("entities") or []),
+            required_aspects=list(qu_dict.get("required_aspects") or []),
+            subqueries=list(qu_dict.get("subqueries") or []),
             explicit_limit=bool(qu_dict.get("explicit_limit", False)),
             want_classify=bool(qu_dict.get("want_classify", False)),
             classify_by=qu_dict.get("classify_by"),
         )
+
+    if top_items:
+        if not account_ids:
+            top_items = []
+            content_map = {}
+        else:
+            try:
+                from omnibox_agent.agent.loop import run_blocking
+                from omnibox_agent.services.retrieval_store import get_content_by_ids
+
+                details = await run_blocking(
+                    get_content_by_ids,
+                    [item.get("content_id") for item in top_items],
+                    account_ids,
+                )
+                content_map = {detail["id"]: detail for detail in details}
+
+                def _resume_content_id(value):
+                    if isinstance(value, int):
+                        return value
+                    text = str(value or "")
+                    return int(text) if text.isdigit() else value
+
+                top_items = [
+                    item for item in top_items
+                    if _resume_content_id(item.get("content_id")) in content_map
+                ]
+            except Exception as e:
+                log.warning("Resume content validation failed, dropping snapshot items: %s", e)
+                top_items = []
+                content_map = {}
 
     _restore_item_documents(top_items, content_map)
 
@@ -1343,7 +1393,6 @@ async def _simple_resume(
     import asyncio as _asyncio
     loop_state = None
     degraded = False
-    account_ids = request_input.get("account_ids") or ctx.input.get("account_ids") or []
     if qu_complete and account_ids:
         from omnibox_agent.agent.loop import run_blocking
         from omnibox_agent.services.ask_orchestrator import finalize_retrieval

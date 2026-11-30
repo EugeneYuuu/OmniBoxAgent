@@ -98,6 +98,8 @@ def count_with_filters_checked(
     platform: str | None = None,
     favorite_only: bool = True,
     keywords: list[str] | None = None,
+    author: str | None = None,
+    content_kind: str | None = None,
 ) -> CountQueryResult:
     if not account_ids:
         return CountQueryResult(ok=False, error="account_ids is empty")
@@ -113,6 +115,12 @@ def count_with_filters_checked(
     if platform:
         conditions.append("c.platform = :plat")
         params["plat"] = platform
+    if author:
+        conditions.append("lower(c.author_name) = lower(:author)")
+        params["author"] = author
+    kind_sql = _content_kind_sql(content_kind)
+    if kind_sql:
+        conditions.append(kind_sql)
 
     terms = [str(k).strip() for k in (keywords or []) if str(k).strip()]
     if terms:
@@ -165,6 +173,8 @@ def count_with_filters(
     platform: str | None = None,
     favorite_only: bool = True,
     keywords: list[str] | None = None,
+    author: str | None = None,
+    content_kind: str | None = None,
 ) -> int:
     """Count user content with optional structured and semantic filters.
 
@@ -189,6 +199,12 @@ def count_with_filters(
         if platform:
             conditions.append("c.platform = :plat")
             params["plat"] = platform
+        if author:
+            conditions.append("lower(c.author_name) = lower(:author)")
+            params["author"] = author
+        kind_sql = _content_kind_sql(content_kind)
+        if kind_sql:
+            conditions.append(kind_sql)
         terms = [str(k).strip() for k in (keywords or []) if str(k).strip()]
         if terms:
             conditions.append(
@@ -238,6 +254,8 @@ def list_content_by_filters(
     time_start: datetime | None = None,
     time_end: datetime | None = None,
     platform: str | None = None,
+    author: str | None = None,
+    content_kind: str | None = None,
     limit: int | None = None,
 ) -> list[dict]:
     """Exact, tenant-scoped filtered listing without lexical matching."""
@@ -258,6 +276,12 @@ def list_content_by_filters(
     if platform:
         conditions.append("c.platform = :plat")
         params["plat"] = platform
+    if author:
+        conditions.append("lower(c.author_name) = lower(:author)")
+        params["author"] = author
+    kind_sql = _content_kind_sql(content_kind)
+    if kind_sql:
+        conditions.append(kind_sql)
     sql = (
         "SELECT c.id AS content_id, c.title, c.summary, c.platform, "
         "c.platform_name, c.author_name, c.cover, c.original_url, "
@@ -275,3 +299,21 @@ def list_content_by_filters(
         return [dict(row._mapping) for row in rows]
     finally:
         session.close()
+
+
+def _content_kind_sql(content_kind: str | None) -> str | None:
+    kind = str(content_kind or "").strip().lower()
+    has_video = "(c.video_url IS NOT NULL AND c.video_url <> '')"
+    has_image = (
+        "(EXISTS (SELECT 1 FROM content_images ci "
+        "WHERE ci.content_item_id = c.id))"
+    )
+    if kind == "video":
+        return has_video
+    if kind == "image":
+        return has_image
+    if kind == "mixed":
+        return f"{has_image} AND {has_video}"
+    if kind == "text":
+        return f"NOT {has_image} AND NOT {has_video}"
+    return None

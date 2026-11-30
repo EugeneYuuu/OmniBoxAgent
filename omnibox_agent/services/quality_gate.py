@@ -79,6 +79,7 @@ def fit_budget(
     budget: int,
     top_k_complete: int = 1,
     est_keys: tuple[str, ...] = ("document", "summary", "title"),
+    preserve_order: bool = False,
 ) -> list[dict]:
     """Fit docs into a token budget, sorted by relevance score.
 
@@ -94,7 +95,8 @@ def fit_budget(
     if not docs:
         return []
 
-    sorted_docs = sorted(docs, key=combo_score, reverse=True)
+    sorted_docs = list(docs) if preserve_order else sorted(
+        docs, key=combo_score, reverse=True)
 
     result = []
     used = 0

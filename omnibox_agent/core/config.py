@@ -100,6 +100,9 @@ class RetrievalConfig:
     rrf_k: int = 60
     rrf_vector_weight: float = 0.6
     rrf_bm25_weight: float = 0.2
+    rrf_entity_weight: float = 0.18
+    rrf_graph_weight: float = 0.15
+    rrf_profile_weight: float = 0.2
     rrf_bm25_enabled: bool = True
     rrf_bm25_top_n: int = 60
     rrf_bm25_rerank_floor: float = 0.25
@@ -175,7 +178,7 @@ class ChunkingConfig:
     合格线须靠 §4.3 消融实验标定。
     """
 
-    algo_version: str = "chunk-v2"
+    algo_version: str = "chunk-v3"
     atomic_max_tokens: int = 400
     long_doc_tokens: int = 1500
     target_max_tokens: int = 500
@@ -628,6 +631,9 @@ def load_config() -> Config:
             rrf_k=int(os.getenv("RRF_K", "60")),
             rrf_vector_weight=float(os.getenv("RRF_VECTOR_WEIGHT", "0.6")),
             rrf_bm25_weight=float(os.getenv("RRF_BM25_WEIGHT", "0.2")),
+            rrf_entity_weight=float(os.getenv("RRF_ENTITY_WEIGHT", "0.18")),
+            rrf_graph_weight=float(os.getenv("RRF_GRAPH_WEIGHT", "0.15")),
+            rrf_profile_weight=float(os.getenv("RRF_PROFILE_WEIGHT", "0.2")),
             rrf_bm25_enabled=os.getenv("RRF_BM25_ENABLED", "true").lower() == "true",
             rrf_bm25_top_n=int(os.getenv("RRF_BM25_TOP_N", "60")),
             rrf_bm25_rerank_floor=_parse_float_env(os.getenv("RRF_BM25_RERANK_FLOOR"), 0.25),
@@ -701,7 +707,7 @@ def load_config() -> Config:
             mcp_retry_max=int(os.getenv("MCP_RETRY_MAX", "2")),
         ),
         chunking=ChunkingConfig(
-            algo_version=os.getenv("CHUNK_ALGO_VERSION", "chunk-v2"),
+            algo_version=os.getenv("CHUNK_ALGO_VERSION", "chunk-v3"),
             atomic_max_tokens=int(os.getenv("CHUNKING_ATOMIC_MAX_TOKENS", "400")),
             long_doc_tokens=int(os.getenv("CHUNKING_LONG_DOC_TOKENS", "1500")),
             target_max_tokens=int(os.getenv("CHUNKING_TARGET_MAX_TOKENS", "500")),

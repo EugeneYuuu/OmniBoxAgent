@@ -107,11 +107,22 @@ def build_system_prompt(
     if show_platform_dist:
         dist_str = "，".join(f"{plat}: {cnt}条" for plat, cnt in sorted(platform_dist.items()))
         parts.append(f"（平台分布: {dist_str}）")
+    required_aspects = list(getattr(qu_result, "required_aspects", None) or [])
+    if required_aspects:
+        parts.append("（回答需覆盖: " + "、".join(required_aspects[:8]) + "）")
     parts.append("\n")
 
-    if top_items:
+    renderable_items = (
+        [
+            item for item in top_items
+            if _lookup_detail(content_map, item.get("content_id"))
+        ]
+        if content_map
+        else list(top_items)
+    )
+    if renderable_items:
         parts.append("【召回到的相关条目】\n")
-        for i, item in enumerate(top_items):
+        for i, item in enumerate(renderable_items):
             cid = item["content_id"]
             detail = _lookup_detail(content_map, cid)
             title = detail.get("title") or item.get("title", "无标题")
@@ -160,7 +171,7 @@ def build_system_prompt(
         parts.append("【召回结果】未找到相关条目。\n")
 
     tag_dist: dict[str, int] = {}
-    for _it in top_items:
+    for _it in renderable_items:
         _d = _lookup_detail(content_map, _it.get("content_id"))
         _raw = _d.get("tags") or _it.get("tags", "")
         for _t in _parse_tags(_raw):

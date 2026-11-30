@@ -51,14 +51,10 @@ def get_sync_status(user_id: str, collection: str | None = None) -> dict:
 
 
 def delete_vectors_for_content_ids(
-    content_ids: list[int], collection: str | None = None
+    content_ids: list[int],
+    collection: str | None = None,
+    user_id: str | None = None,
 ) -> int:
-    """删除指定笔记的全部 chunk（源删除 / 取消收藏）。
-
-    按 `where={"note_id": ...}` 删，天然覆盖任意数量 chunk——旧实现枚举
-    `content_{id}` / `{id}#main` / `{id}#media` 三种一次性 id，切片化后
-    必然漏删。
-    """
     ids = [str(c) for c in content_ids if str(c).strip()]
     remaining = delete_notes(ids, collection=collection)
     if remaining != 0:
@@ -66,7 +62,14 @@ def delete_vectors_for_content_ids(
             f"删除向量后仍有 {remaining} 条残留"
             if remaining > 0 else "向量删除失败，无法确认残留状态"
         )
-    _bump_vector_version()
+    from omnibox_agent.services.sparse_index import get_sparse_index
+    from omnibox_agent.services.entity_index import get_entity_index
+    from omnibox_agent.services.profile_index import delete_note_profiles
+
+    get_sparse_index().delete_by_note_ids(ids)
+    get_entity_index().delete_by_note_ids(ids)
+    delete_note_profiles(ids, strict=True)
+    _bump_vector_version(user_id or "")
     return len(ids)
 
 

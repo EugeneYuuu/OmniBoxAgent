@@ -43,9 +43,11 @@ async def embed_status(user_id: str):
 
 @router.post("/delete", response_model=dict)
 async def embed_delete(request: EmbedDeleteRequest):
-    """Delete vectors for specific content IDs."""
     try:
-        deleted = delete_vectors_for_content_ids(request.content_ids)
+        deleted = delete_vectors_for_content_ids(
+            request.content_ids,
+            user_id=request.user_id,
+        )
         return {"ok": True, "deleted": deleted}
     except Exception as e:
         log.exception("Embed delete failed")

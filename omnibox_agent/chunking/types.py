@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-CHUNK_ALGO_VERSION = "chunk-v2"
+CHUNK_ALGO_VERSION = "chunk-v3"
 
 SegmentKind = Literal["title", "body", "media", "comment", "tag"]
 ChunkKind = Literal["body", "media", "comment"]

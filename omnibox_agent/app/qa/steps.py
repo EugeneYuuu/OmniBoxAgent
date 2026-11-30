@@ -181,6 +181,8 @@ class RetrieveStep(PipelineStep):
             new_loop_state,
             run_retrieval_loop,
         )
+        from omnibox_agent.services.multi_query_retrieval import retrieve_many
+        from omnibox_agent.services.query_planner import build_query_plan
 
         perception = ctx.artifacts.get("perception")
         # Defensive: if ParseStep failed non-critically and never wrote a
@@ -205,6 +207,11 @@ class RetrieveStep(PipelineStep):
                 intent=perception.intent if perception else None,
                 tags=perception.tags if perception else [],
                 platform=perception.platform if perception else None,
+                author=perception.author if perception else None,
+                content_kind=perception.content_kind if perception else None,
+                entities=list(perception.entities) if perception else [],
+                required_aspects=list(perception.required_aspects) if perception else [],
+                subqueries=list(perception.subqueries) if perception else [],
                 time_range_start=perception.time_range_start if perception else None,
                 time_range_end=perception.time_range_end if perception else None,
                 recency=perception.recency if perception else False,
@@ -232,6 +239,8 @@ class RetrieveStep(PipelineStep):
                 platform=perception.platform,
                 favorite_only=bool(ctx.input.get("favorite_only", True)),
                 keywords=_meaningful_keywords(perception) or None,
+                author=perception.author,
+                content_kind=perception.content_kind,
             )
             if not count_result.ok:
                 raise PipelineAborted("Count unavailable", code="count")
@@ -279,19 +288,46 @@ class RetrieveStep(PipelineStep):
         # 降级（对齐原静默降级，但挂 flag 供 done metadata 观测，§10/#12）。
         pool = None
         try:
-            pool = await run_blocking(
-                retrieve_candidates,
+            plan = build_query_plan(
                 perception,
-                account_ids,
-                ctx.input,
-                self._config.retrieval,
+                ctx.input.get("query", "") or perception.resolved_query,
+                max_queries=int(self._config.query_decomposition.max_subqueries),
             )
+            if plan.eligible:
+                ctx.metrics["retrieval_plan"] = {
+                    "queries": [item.query for item in plan.subqueries],
+                }
+                pool = await retrieve_many(
+                    perception,
+                    plan,
+                    account_ids,
+                    ctx.input,
+                    self._config.retrieval,
+                )
+            else:
+                pool = await run_blocking(
+                    retrieve_candidates,
+                    perception,
+                    account_ids,
+                    ctx.input,
+                    self._config.retrieval,
+                )
         except Exception as e:
             log.warning("RetrieveStep: retrieve_candidates failed: %s", e)
             ctx.flags["retrieval_degraded"] = True
 
         items = list(pool.items) if pool else []
         recall_meta = pool.recall_meta if pool else {}
+        if recall_meta.get("retrieval_warning"):
+            warning = str(recall_meta["retrieval_warning"])
+            ctx.metrics["retrieval_warning"] = warning
+            ctx.flags[f"retrieval_warning:{warning}"] = True
+            if warning in ("vector_failed_sparse_empty", "vector_index_empty"):
+                ctx.flags["retrieval_degraded"] = True
+        ctx.metrics["retrieval_channels"] = {
+            name: len(recall_meta.get(f"{name}_ids") or [])
+            for name in ("vec", "bm25", "entity", "graph", "profile")
+        }
 
         # 有界迭代检索循环（§7）：质量门纯计算决定是否进入；进入 ≠ 补检
         # （LLM stop/no_gain 零检索）。终止优先级与 deadline 由循环内保证。

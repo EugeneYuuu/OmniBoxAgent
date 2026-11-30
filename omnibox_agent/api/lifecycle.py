@@ -46,6 +46,7 @@ def stop_trace_flush() -> None:
 
 
 _trace_cleanup_task: asyncio.Task | None = None
+_index_bootstrap_task: asyncio.Task | None = None
 
 
 async def _trace_cleanup_worker() -> None:
@@ -69,6 +70,49 @@ def stop_trace_cleanup() -> None:
     if _trace_cleanup_task is not None:
         _trace_cleanup_task.cancel()
         _trace_cleanup_task = None
+
+
+async def _bootstrap_retrieval_indexes(*, chunk_collection_empty: bool) -> None:
+    """Build missing chunk/derived indexes once in the background.
+
+    This mirrors the self-healing index setup used by local-first RAG systems:
+    the service remains available, while missing authoritative chunks and
+    derived sparse/entity/profile indexes are rebuilt from MySQL.
+    """
+    try:
+        if chunk_collection_empty:
+            from omnibox_agent.services.index_maintenance import (
+                backfill_missing_notes,
+            )
+
+            stats = await backfill_missing_notes(limit=0, sleep_s=0.2)
+            log.warning("chunk index bootstrap finished: %s", stats)
+        from omnibox_agent.services.index_maintenance import (
+            reconcile_derived_indexes,
+        )
+
+        stats = await reconcile_derived_indexes(sleep_s=0.05)
+        log.warning("derived index bootstrap finished: %s", stats)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        log.exception("retrieval index bootstrap failed: %s", e)
+
+
+def start_retrieval_index_bootstrap(*, chunk_collection_empty: bool) -> None:
+    global _index_bootstrap_task
+    if _index_bootstrap_task is not None and not _index_bootstrap_task.done():
+        return
+    _index_bootstrap_task = asyncio.create_task(
+        _bootstrap_retrieval_indexes(chunk_collection_empty=chunk_collection_empty)
+    )
+
+
+def stop_retrieval_index_bootstrap() -> None:
+    global _index_bootstrap_task
+    if _index_bootstrap_task is not None:
+        _index_bootstrap_task.cancel()
+        _index_bootstrap_task = None
 
 
 def get_harness():
@@ -159,30 +203,35 @@ async def start_harness() -> dict[str, Any]:
             "ChromaDB collection '%s' ready, count=%s (VECTOR_COLLECTION=%s)",
             coll.name, count, active_collection_name(),
         )
-        if count == 0:
+        chunk_collection_empty = count == 0
+        if chunk_collection_empty:
             log.warning(
                 "ChromaDB collection '%s' is EMPTY — 向量召回将全部为空。"
-                "先跑 scripts/backfill_chunks.py 回灌，或确认上游入库是否真的收到了正文"
+                "服务将后台从 MySQL 自动回灌，或确认上游入库是否真的收到了正文"
                 "（只写标题的笔记按规范不产 chunk）。",
                 coll.name,
             )
-            if getattr(cfg.chunking, "auto_backfill_on_empty", False):
-                import asyncio as _asyncio
-
-                from omnibox_agent.services.index_maintenance import (
-                    backfill_missing_notes,
-                )
-
-                _asyncio.create_task(
-                    backfill_missing_notes(
-                        limit=int(getattr(cfg.chunking, "auto_backfill_limit", 200) or 0)
-                    )
-                )
-                log.warning("empty collection → auto backfill scheduled (CHUNKING_AUTO_BACKFILL=on)")
+        start_retrieval_index_bootstrap(
+            chunk_collection_empty=chunk_collection_empty)
     except Exception as e:
         msg = f"ChromaDB init failed: {e}"
         log.error(msg)
         errors.append(msg)
+
+    try:
+        from omnibox_agent.services.entity_index import get_entity_index
+        from omnibox_agent.services.profile_index import ensure_profile_collection
+        from omnibox_agent.services.sparse_index import get_sparse_index
+
+        sparse_stats = get_sparse_index().stats()
+        entity_stats = get_entity_index().stats()
+        profile_count = int(ensure_profile_collection().count())
+        log.info(
+            "Retrieval indexes ready: sparse=%s entities=%s profile_vectors=%s",
+            sparse_stats, entity_stats, profile_count,
+        )
+    except Exception as e:
+        log.warning("Derived retrieval indexes unavailable: %s", e)
 
     if errors:
         return {"ok": False, "errors": errors}
@@ -202,6 +251,7 @@ async def start_harness() -> dict[str, Any]:
 async def stop_harness() -> None:
     """Stop harness gracefully."""
     global _harness
+    stop_retrieval_index_bootstrap()
     stop_trace_cleanup()
     stop_trace_flush()
     if _harness is None:

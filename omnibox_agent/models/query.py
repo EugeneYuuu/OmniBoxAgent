@@ -25,6 +25,11 @@ class QueryUnderstandingResult(BaseModel):
     time_range_end: datetime | None = None
     platform: str | None = None
     tags: list[str] = Field(default_factory=list)
+    author: str | None = None
+    content_kind: str | None = None
+    entities: list[str] = Field(default_factory=list)
+    required_aspects: list[str] = Field(default_factory=list)
+    subqueries: list[str] = Field(default_factory=list)
     # True when the user expects a bounded result（与 _rule_parse / LLM parse 同口径）：
     #   - intent ∈ {COUNT, EXIST_CHECK}（"多少/几个"/"有没有"）
     #   - 显式时间窗（"最近一周"/"上个月"，规则兜底强制）

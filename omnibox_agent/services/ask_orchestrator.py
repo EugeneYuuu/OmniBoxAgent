@@ -177,6 +177,22 @@ def _enrich_fused_items(fused: list[dict], content_map: dict[int, dict]) -> None
             item["document"] = summary
 
 
+def _filter_existing_retrieval_items(
+    items: list[dict],
+    content_map: dict[int, dict],
+) -> tuple[list[dict], int]:
+    valid_ids = set(content_map.keys())
+    kept = [
+        item
+        for item in items
+        if _cid_key(item.get("content_id")) in valid_ids
+    ]
+    dropped = len(items) - len(kept)
+    if dropped:
+        log.warning("dropped %d retrieval hits missing from MySQL", dropped)
+    return kept, dropped
+
+
 def _orphan_hits() -> int:
     """本次进程累计的孤儿命中数（命中 chunk 但 parent 已不在索引，被丢弃）。"""
     try:
@@ -207,6 +223,7 @@ def retrieve_candidates(
     cfg: Any = None,
     *,
     candidate_n_override: int | None = None,
+    query_emb_override: list[float] | None = None,
 ) -> CandidatePool:
     """候选召回层（§4）：粗召回 + 评论补充 + RRF + LT 软加权 + 按查询类型排序。
 
@@ -266,6 +283,8 @@ def retrieve_candidates(
             time_end=time_end,
             platform=platform,
             favorite_only=favorite_only,
+            author=getattr(qu_result, "author", None),
+            content_kind=getattr(qu_result, "content_kind", None),
         )
         if not count_result.ok:
             raise RuntimeError(
@@ -275,6 +294,8 @@ def retrieve_candidates(
             time_start=time_start,
             time_end=time_end,
             platform=platform,
+            author=getattr(qu_result, "author", None),
+            content_kind=getattr(qu_result, "content_kind", None),
             limit=limit_count if limit_count and limit_count > 0 else None,
         )
         items: list[dict] = []
@@ -308,6 +329,8 @@ def retrieve_candidates(
             time_end=qu_result.time_range_end,
             platform=platform,
             favorite_only=favorite_only,
+            author=getattr(qu_result, "author", None),
+            content_kind=getattr(qu_result, "content_kind", None),
         )
         if full_count > 0:
             candidate_n = max(candidate_n, full_count)
@@ -330,17 +353,26 @@ def retrieve_candidates(
         comment_budget = cfg.comment_candidate_n
 
     user_id = request_input.get("user_id", "")
+    semantic_filters = {
+        "user_id": user_id,
+        "platform": platform,
+        "time_start": time_start,
+        "time_end": time_end,
+        "author": getattr(qu_result, "author", None),
+        "content_kind": getattr(qu_result, "content_kind", None),
+    }
 
     vector_results: list[dict] = []
     comment_results: list[dict] = []
     vector_failed = False
+    shared_emb: list[float] | None = None
     try:
         comment_weight = cfg.rrf_comment_weight
         from omnibox_agent.services.chunk_retrieval import (
             aggregate_chunk_hits, vector_fetch_n,
         )
         from omnibox_agent.services.embedding_service import embed_text
-        shared_emb = embed_text(search_query, timeout=15.0)
+        shared_emb = query_emb_override or embed_text(search_query, timeout=15.0)
         if shared_emb:
             fetch_n = vector_fetch_n(candidate_n, cfg.retrieval_max_candidates)
             chunk_hits = vector_search(
@@ -353,6 +385,7 @@ def retrieve_candidates(
                 favorite_only=favorite_only,
                 source_kinds=["body", "media"],
                 query_emb=shared_emb,
+                filters=semantic_filters,
                 raise_errors=True,
             )
             vector_results = aggregate_chunk_hits(chunk_hits, keep_top=candidate_n)
@@ -367,6 +400,7 @@ def retrieve_candidates(
                     favorite_only=favorite_only,
                     source_kinds=["comment"],
                     query_emb=shared_emb,
+                    filters=semantic_filters,
                     raise_errors=True,
                 )
                 comment_results = aggregate_chunk_hits(
@@ -381,33 +415,128 @@ def retrieve_candidates(
         vector_failed = True
         log.warning("Vector search failed: %s", e)
 
-    bm25_results: list[dict] = []
-    bm25_forced = vector_failed and bool(account_ids)
-    if (cfg.rrf_bm25_enabled or bm25_forced) and account_ids:
+    profile_results: list[dict] = []
+    if shared_emb and user_id:
         try:
-            from omnibox_agent.services.bm25_search import bm25_search, load_corpus
-            corpus = load_corpus(
-                request_input.get("user_id", ""),
-                account_ids,
+            from omnibox_agent.services.profile_index import search_profiles
+
+            profile_results = search_profiles(
+                shared_emb,
+                user_id=user_id,
                 platform=platform,
                 time_start=time_start,
                 time_end=time_end,
+                author=getattr(qu_result, "author", None),
+                content_kind=getattr(qu_result, "content_kind", None),
+                top_n=min(max(candidate_n, 20), cfg.retrieval_max_candidates),
             )
-            bm25_results = bm25_search(search_query, corpus, top_n=cfg.rrf_bm25_top_n)
+        except Exception as e:
+            log.warning("profile lane skipped: %r", e)
+
+    bm25_results: list[dict] = []
+    sparse_warning = ""
+    bm25_forced = vector_failed and bool(account_ids)
+    if (cfg.rrf_bm25_enabled or bm25_forced) and account_ids:
+        try:
+            from omnibox_agent.services.sparse_index import get_sparse_index
+
+            bm25_results = get_sparse_index().search(
+                search_query,
+                user_id=request_input.get("user_id", ""),
+                account_ids=account_ids,
+                platform=platform,
+                time_start=time_start,
+                time_end=time_end,
+                author=getattr(qu_result, "author", None),
+                content_kind=getattr(qu_result, "content_kind", None),
+                tags=getattr(qu_result, "tags", None),
+                top_n=cfg.rrf_bm25_top_n,
+            )
             if bm25_forced:
-                log.warning("vector channel unavailable → degraded to BM25-only, %d hits",
+                log.warning("vector channel unavailable → degraded to sparse-only, %d hits",
                             len(bm25_results))
                 try:
                     from omnibox_agent.agent.events import emit_trace
 
-                    emit_trace("qa.vector_fallback_bm25", phase="qa",
+                    emit_trace("qa.vector_fallback_sparse", phase="qa",
                                data={"hits": len(bm25_results)})
                 except Exception:
                     pass
             else:
-                log.info("bm25 supplement: %d hits (enabled)", len(bm25_results))
+                log.info("sparse supplement: %d hits", len(bm25_results))
         except Exception as e:
-            log.warning("bm25 supplement skipped: %r", e)
+            sparse_warning = "sparse_index_error"
+            log.warning("sparse supplement skipped: %r", e)
+
+        try:
+            from omnibox_agent.services.chroma_store import resolve_collection
+            from omnibox_agent.services.sparse_index import get_sparse_index
+
+            collection_count = int(resolve_collection().count())
+            sparse_notes = int(get_sparse_index().stats(
+                request_input.get("user_id", "")).get("notes", 0))
+            if collection_count == 0:
+                sparse_warning = sparse_warning or "vector_index_empty"
+            elif sparse_notes == 0:
+                sparse_warning = sparse_warning or "sparse_index_missing"
+            else:
+                from omnibox_agent.services.vector_search import (
+                    full_candidate_budget,
+                )
+
+                expected_notes = int(full_candidate_budget(
+                    request_input.get("user_id", ""),
+                    source_kinds=["body", "media"],
+                    fallback=0,
+                ) or 0)
+                if expected_notes > sparse_notes:
+                    sparse_warning = sparse_warning or "sparse_index_stale"
+        except Exception:
+            pass
+        if bm25_forced and not bm25_results:
+            sparse_warning = "vector_failed_sparse_empty"
+
+    entity_results: list[dict] = []
+    if account_ids:
+        try:
+            from omnibox_agent.services.entity_index import (
+                extract_query_entities,
+                get_entity_index,
+            )
+
+            query_entities = extract_query_entities(
+                getattr(qu_result, "entities", None) or [],
+                search_query,
+            )
+            if query_entities:
+                entity_results = get_entity_index().search(
+                    query_entities,
+                    user_id=request_input.get("user_id", ""),
+                    platform=platform,
+                    time_start=time_start,
+                    time_end=time_end,
+                    author=getattr(qu_result, "author", None),
+                    content_kind=getattr(qu_result, "content_kind", None),
+                    top_n=max(20, cfg.rrf_bm25_top_n // 2),
+                )
+        except Exception as e:
+            log.warning("entity lane skipped: %r", e)
+
+    graph_results: list[dict] = []
+    if entity_results:
+        try:
+            from omnibox_agent.services.graph_retrieval import expand_graph
+
+            graph_results = expand_graph(
+                entity_results,
+                query=search_query,
+                qu=qu_result,
+                user_id=request_input.get("user_id", ""),
+                platform=platform,
+                top_n=max(10, cfg.rrf_bm25_top_n // 3),
+            )
+        except Exception as e:
+            log.warning("graph lane skipped: %r", e)
 
     if time_start is not None or time_end is not None:
         vector_results = filter_items_by_time(vector_results, time_start, time_end)
@@ -417,11 +546,17 @@ def retrieve_candidates(
     fused = _rrf_fusion(
         vector_results=vector_results,
         bm25_results=bm25_results,
+        entity_results=entity_results,
+        graph_results=graph_results,
+        profile_results=profile_results,
         comment_results=comment_results,
         qu_tags=qu_result.tags,
         k=cfg.rrf_k,
         vector_weight=cfg.rrf_vector_weight,
         bm25_weight=cfg.rrf_bm25_weight,
+        entity_weight=cfg.rrf_entity_weight,
+        graph_weight=cfg.rrf_graph_weight,
+        profile_weight=cfg.rrf_profile_weight,
         comment_weight=cfg.rrf_comment_weight,
         tag_boost_factor=cfg.tag_boost_factor,
         freshness_lambda=cfg.freshness_lambda,
@@ -434,10 +569,17 @@ def retrieve_candidates(
         _base = _rrf_fusion(
             vector_results=vector_results,
             bm25_results=[],
+            entity_results=entity_results,
+            graph_results=graph_results,
+            profile_results=profile_results,
             comment_results=comment_results,
             qu_tags=qu_result.tags,
             k=cfg.rrf_k, vector_weight=cfg.rrf_vector_weight,
-            bm25_weight=cfg.rrf_bm25_weight, comment_weight=cfg.rrf_comment_weight,
+            bm25_weight=cfg.rrf_bm25_weight,
+            entity_weight=cfg.rrf_entity_weight,
+            graph_weight=cfg.rrf_graph_weight,
+            profile_weight=cfg.rrf_profile_weight,
+            comment_weight=cfg.rrf_comment_weight,
             tag_boost_factor=cfg.tag_boost_factor, freshness_lambda=cfg.freshness_lambda,
             has_time_range=time_start is not None or time_end is not None,
             is_exist_check=qu_result.intent == Intent.EXIST_CHECK,
@@ -482,6 +624,8 @@ def retrieve_candidates(
             platform=platform,
             favorite_only=favorite_only,
             keywords=count_keywords,
+            author=getattr(qu_result, "author", None),
+            content_kind=getattr(qu_result, "content_kind", None),
         )
         if not count_result.ok:
             raise RuntimeError(f"count unavailable: {count_result.error}")
@@ -495,12 +639,16 @@ def retrieve_candidates(
         "limit_count": limit_count,
         "vec_ids": {str(it.get("content_id")) for it in vector_results},
         "bm25_ids": {str(it.get("content_id")) for it in bm25_results},
+        "entity_ids": {str(it.get("content_id")) for it in entity_results},
+        "graph_ids": {str(it.get("content_id")) for it in graph_results},
+        "profile_ids": {str(it.get("content_id")) for it in profile_results},
         "baseline_rrf": baseline_rrf,
         "applied_filters": {
             "platform": platform,
             "time_start": time_start.isoformat() if time_start else None,
             "time_end": time_end.isoformat() if time_end else None,
         },
+        "retrieval_warning": sparse_warning,
     })
 
 
@@ -602,11 +750,6 @@ def retrieve_pipeline(
                     emit_trace("qa.rerank_fallback", phase="qa",
                                 data={"reason": str(e)[:200]})
 
-    platform_dist: dict[str, int] = {}
-    for item in fused:
-        pn = item.get("platform_name") or item.get("platform") or "unknown"
-        platform_dist[pn] = platform_dist.get(pn, 0) + 1
-
     if limit_count and limit_count > 0:
         top_n = (
             [it for it in fused if not it.get("is_comment_match")][:int(limit_count)]
@@ -617,8 +760,15 @@ def retrieve_pipeline(
     top_ids = [item["content_id"] for item in top_n]
     content_details = get_content_by_ids(top_ids, account_ids)
     content_map = {c["id"]: c for c in content_details}
+    top_n, dropped = _filter_existing_retrieval_items(top_n, content_map)
+    if dropped and not filtered_listing and qu_result.intent != Intent.COUNT:
+        total_count = max(0, total_count - dropped)
 
     _enrich_fused_items(top_n, content_map)
+    platform_dist: dict[str, int] = {}
+    for item in top_n:
+        pn = item.get("platform_name") or item.get("platform") or "unknown"
+        platform_dist[pn] = platform_dist.get(pn, 0) + 1
 
     from omnibox_agent.agent.events import emit_trace
     emit_trace("qa.retrieve", phase="qa",
@@ -722,8 +872,12 @@ def _merge_order_without_rerank(
         it.get("_pool_ranks") and "_loop_round" in it for it in mains)
     if mains and can_recompute:
         for it in mains:
-            it["rrf_score"] = sum(
-                1.0 / (rrf_k + r + 1) for r in it["_pool_ranks"])
+            weighted = it.get("_query_scores") or []
+            it["rrf_score"] = (
+                sum(float(value or 0.0) for value in weighted)
+                if weighted
+                else sum(1.0 / (rrf_k + r + 1) for r in it["_pool_ranks"])
+            )
         mains.sort(key=lambda x: x["rrf_score"], reverse=True)
         return mains
 
@@ -855,21 +1009,42 @@ def finalize_retrieval(
         except Exception:
             pass
 
+    requirements = [
+        *list(getattr(original_qu, "required_aspects", None) or []),
+        *list(getattr(original_qu, "subqueries", None) or []),
+    ]
+    if intent_is_semantic and not time_listing and len(mains) > 1 and requirements:
+        try:
+            from omnibox_agent.services.context_selection import select_with_coverage
+
+            mains, covered = select_with_coverage(mains, requirements)
+            from omnibox_agent.agent.events import emit_trace
+
+            emit_trace("qa.coverage_selection", phase="qa", data={
+                "requirements": requirements[:8],
+                "covered": covered,
+                "selected": len(mains),
+            })
+        except Exception as exc:  # noqa: BLE001 - selection is best-effort
+            log.warning("coverage selection skipped: %s", exc)
+
     if limit_count and limit_count > 0:
         mains = mains[:int(limit_count)]
     final_items = mains + comments
 
     total_count = (initial_total_count
                    if initial_total_count is not None else len(final_items))
+    top_ids = [item["content_id"] for item in final_items]
+    content_details = get_content_by_ids(top_ids, account_ids)
+    content_map = {c["id"]: c for c in content_details}
+    final_items, dropped = _filter_existing_retrieval_items(final_items, content_map)
+    if dropped:
+        total_count = max(len(final_items), total_count - dropped)
+    _enrich_fused_items(final_items, content_map)
     platform_dist: dict[str, int] = {}
     for item in final_items:
         pn = item.get("platform_name") or item.get("platform") or "unknown"
         platform_dist[pn] = platform_dist.get(pn, 0) + 1
-
-    top_ids = [item["content_id"] for item in final_items]
-    content_details = get_content_by_ids(top_ids, account_ids)
-    content_map = {c["id"]: c for c in content_details}
-    _enrich_fused_items(final_items, content_map)
 
     if fit_budget_field is not None:
         budget = int(getattr(generation_cfg, fit_budget_field))
@@ -881,7 +1056,12 @@ def finalize_retrieval(
         )
     try:
         from omnibox_agent.services.quality_gate import fit_budget
-        _fit_kwargs: dict = {}
+        _fit_kwargs: dict = {
+            # Coverage/MMR selection is authoritative after reranking. Re-sorting
+            # here would erase the selected evidence order, as observed in the
+            # 2026-11-28 retrieval test.
+            "preserve_order": True,
+        }
         if top_k_complete is not None:
             _fit_kwargs["top_k_complete"] = int(top_k_complete)
         if est_keys is not None:
@@ -941,6 +1121,12 @@ def _rrf_fusion(
     k: int = 60,
     vector_weight: float = 0.6,
     bm25_weight: float = 0.2,
+    entity_results: list[dict] | None = None,
+    entity_weight: float = 0.25,
+    graph_results: list[dict] | None = None,
+    graph_weight: float = 0.15,
+    profile_results: list[dict] | None = None,
+    profile_weight: float = 0.2,
     comment_results: list[dict] | None = None,
     comment_weight: float = 0.3,
     tag_boost_factor: float = 0.15,
@@ -979,6 +1165,32 @@ def _rrf_fusion(
         cid = _cid_key(item["content_id"])
         rrf = bm25_weight / (k + rank + 1)
         scores[cid] = scores.get(cid, 0.0) + rrf
+        if cid not in metadata:
+            metadata[cid] = item
+
+    for rank, item in enumerate(entity_results or []):
+        cid = _cid_key(item["content_id"])
+        rrf = entity_weight / (k + rank + 1)
+        scores[cid] = scores.get(cid, 0.0) + rrf
+        if cid not in metadata:
+            metadata[cid] = item
+        elif item.get("matched_entities"):
+            metadata[cid]["matched_entities"] = item["matched_entities"]
+
+    for rank, item in enumerate(graph_results or []):
+        cid = _cid_key(item["content_id"])
+        rrf = graph_weight / (k + rank + 1)
+        scores[cid] = scores.get(cid, 0.0) + rrf
+        if cid not in metadata:
+            metadata[cid] = item
+        elif item.get("matched_entities"):
+            metadata[cid]["graph_entities"] = item["matched_entities"]
+
+    for rank, item in enumerate(profile_results or []):
+        cid = _cid_key(item["content_id"])
+        rrf = profile_weight / (k + rank + 1)
+        sim = float(item.get("score", 0.0) or 0.0)
+        scores[cid] = scores.get(cid, 0.0) + rrf * sim
         if cid not in metadata:
             metadata[cid] = item
 
